@@ -246,7 +246,55 @@ static void precisionTests() {
     assert(pair.attempts < 30);
 }
 
+static void recoveryTests() {
+    // The highest platform requires a later approach and no second tap.
+    // A ground sensor will suggest a spurious jump on the new landing.
+    for (int offset : {4, 8, -4, 7, -9}) {
+        Planner p;
+        p.best = *Macro::decode("ONEBOT1 240 1100 0 0 180 400 840 845 914 919 1026 1031");
+        while (p.attempts < 120 && !p.best.complete) {
+            p.plan();
+            p.dashFrame(181,true,12,1);
+            p.dashFrame(400,false,12,1);
+            p.observeGround(1026,true,true);
+            if (p.canJump(1026)) p.obstacle(1026,false);
+            p.observeGround(1099,true,false);
+            bool passed = p.trial == std::vector<int>{180,400,840,845,914+offset,919+offset};
+            p.finish(passed ? 1200 : 1100, Kind::Tap, passed);
+        }
+        assert(p.best.complete);
+        if (offset == 8) assert(p.attempts <= 5);
+    }
+
+    Planner late;
+    late.best = *Macro::decode("ONEBOT1 240 600 0 0 490 495 593 598");
+    late.plan();
+    late.observeGround(593,true,true);
+    late.finish(600,Kind::Tap,false);
+    late.plan();
+    assert((late.trial == std::vector<int>{490,495,584,589}));
+
+    // Wave turns can be either press or release. Never move the entry.
+    for (bool held : {true,false}) {
+        Planner wave;
+        wave.best = *Macro::decode("ONEBOT1 240 400 0 2 290 295 352 373");
+        if (held) wave.best.edges.pop_back();
+        auto prefix = wave.best.edges;
+        for (int i=0; i<10; ++i) {
+            wave.plan();
+            wave.observeGround(341,false,false,true);
+            assert(std::equal(prefix.begin(),prefix.end(),wave.trial.begin(),wave.trial.end()) ||
+                   (wave.trial.size() == prefix.size()+1 &&
+                    std::equal(prefix.begin(), prefix.end(), wave.trial.begin())));
+            if (wave.trial.back() == 390) break;
+            wave.finish(400,Kind::Flight,false);
+        }
+        assert(wave.attempts == 3 && wave.trial.back() == 390);
+    }
+}
+
 int main() {
+    recoveryTests();
     precisionTests();
     dashTests();
     sceneTests();

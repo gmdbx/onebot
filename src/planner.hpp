@@ -100,6 +100,7 @@ class Planner {
     int nextOrb = -1;
     int nextDelay = 2;
     bool observed = false;
+    int waveStart = -1, bestWaveStart = -1;
     struct Ground {
         bool cube = false;
         int landed = -1;
@@ -257,6 +258,33 @@ class Planner {
                 jumpAfter = endTick+12;
                 return fresh();
             };
+            const int lead = best.ticks - e[last];
+            // A late tap just before impact may still be near the foot of
+            // the obstacle. Try wider offsets first, then refine by one tick.
+            if (lead <= 13 && bestFloor.last >= e[last]-2) {
+                for (int d : {9, 17, 26, 6, 12, 21, 33})
+                    if (shift(-d, 0)) return true;
+            }
+            // Moving the approach can put the cube on top of a ledge,
+            // making the old second jump fatal. Give it a chance to walk
+            // off instead. Orb contacts are still processed in this window.
+            const bool pair = basic(last-2) && e[last]-e[last-2] <= 145;
+            auto walkOff = [&](int delta) {
+                if (!pair) return false;
+                int begin = last-2;
+                int tick = e[begin]+delta;
+                if (tick < lower || (begin && e[begin-1] >= tick) ||
+                    tick+5 >= e[last]) return false;
+                prefix(e[begin]);
+                tap(tick, 5);
+                autoFrom = tick+1;
+                jumpAfter = best.ticks;
+                return fresh();
+            };
+            if (pair && lead >= 30 && bestFloor.last <= e[last]+6) {
+                for (int d : {0, 4, 8, -4, 12, -8})
+                    if (walkOff(d)) return true;
+            }
             for (int d = 1; d <= 24; ++d) {
                 if (shift(-d,0) || shift(d,0)) return true;
                 if (d == 2) {
@@ -264,15 +292,50 @@ class Planner {
                     jumpAfter = e[last]+55;
                     if (fresh()) return true;
                 }
-                if (d <= 12 && basic(last-2) && e[last]-e[last-2] <= 145) {
+                if (d <= 12 && pair) {
                     if (shift(-d,-d) || shift(d,d)) return true;
                     if (d <= 6 && (shift(0,-d) || shift(0,d))) return true;
+                    if (d >= 4 && (walkOff(d-3) || walkOff(3-d))) return true;
                 }
             }
+            for (int d = 10; d <= 24; ++d)
+                if (walkOff(d) || walkOff(-d)) return true;
         }
         // Sweep every possible grounded tick, not additional taps in free fall.
         for (int t = std::max(bestFloor.landed, best.ticks-75); t <= bestFloor.last; ++t)
             if (atGround(t)) return true;
+        return false;
+    }
+
+    // A wave changes slope on either edge. Plan a single turn first,
+    // then move the previous turn if the corridor needs a different height.
+    bool steerWave() {
+        if (bestWaveStart < 0 || best.kind != Kind::Flight) return false;
+        auto const& e = best.edges;
+        int floorTick = std::max({bestWaveStart, protectedTick(), best.ticks-96});
+        if (!guide.empty()) floorTick = std::max(floorTick, guide.back().last+1);
+        const int impact = best.ticks-1;
+        auto turn = [&](std::size_t keep, int t, int second = -1) {
+            if (t < floorTick || t >= impact || (keep && e[keep-1] >= t)) return false;
+            if (second != -1 && (second <= t || second >= impact)) return false;
+            trial.assign(e.begin(), e.begin()+keep);
+            trial.push_back(t);
+            if (second != -1) trial.push_back(second);
+            autoFrom = trial.back()+1;
+            return fresh();
+        };
+        auto n = e.size();
+        for (int lead : {5, 9, 3, 14, 2, 7, 1, 11, 18, 22})
+            if (turn(n,impact-lead)) return true;
+        if (n && e.back() >= floorTick) {
+            for (int d = 1; d <= 12; ++d)
+                if (turn(n-1,e.back()+d) || turn(n-1,e.back()-d)) return true;
+            for (int d : {2, -2, 4, -4, 1, -1, 6, -6, 8, -8})
+                for (int lead : {4, 8, 2, 12})
+                    if (turn(n-1,e.back()+d,impact-lead)) return true;
+        }
+        for (int lead=1; lead<=44; ++lead)
+            if (turn(n,impact-lead)) return true;
         return false;
     }
 
@@ -325,7 +388,9 @@ class Planner {
 
 public:
     static constexpr int maxStale = 160;
-    void observeGround(int tick, bool cube, bool grounded) {
+    void observeGround(int tick, bool cube, bool grounded, bool wave = false) {
+        if (!wave) waveStart = -1;
+        else if (waveStart < 0) waveStart = tick;
         floor.cube = cube;
         if (cube && grounded) {
             if (floor.last < 0 || floor.last < tick - 1) floor.landed = tick;
@@ -341,6 +406,7 @@ public:
 
     void plan() {
         floor = {};
+        waveStart = -1;
         contacts.clear();
         dash = {};
         freePress = timedPress = -1;
@@ -366,6 +432,7 @@ public:
             }
             return;
         }
+        if ((stale < 10 || stale % 5 != 0) && steerWave()) return;
         // Interleave entry and jump changes so a solved dash cannot monopolize search.
         if (stale % 3 != 2 && (stale < 16 || stale % 5 != 0) && chooseRelease()) return;
         if ((stale < 10 || stale % 4 != 3) && preciseCube()) return;
@@ -490,6 +557,7 @@ public:
         if (ticks <= best.ticks && !won) {
             if (rescan) {
                 bestFloor = floor;
+                bestWaveStart = waveStart;
                 guide = contacts;
                 bestDash = dash;
                 // The old release may have survived longer than the new full hold.
@@ -512,6 +580,7 @@ public:
         guide = contacts;
         bestDash = dash;
         bestFloor = floor;
+        bestWaveStart = waveStart;
         if (dash.press < 0 || (dash.end >= 0 && ticks - dash.end > 165)) {
             dashTried.clear();
             crashPress = -1;

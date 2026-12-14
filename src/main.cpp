@@ -89,7 +89,7 @@ struct SceneIndex {
         planner.dashFrame(tick, p->m_isDashing, source, sent);
         bool cube = !p->m_isDashing && !p->m_isShip && !p->m_isDart && !p->m_isBird &&
                     !p->m_isBall && !p->m_isSpider && !p->m_isSwing && !p->m_isRobot;
-        planner.observeGround(tick, cube, p->m_isOnGround);
+        planner.observeGround(tick, cube, p->m_isOnGround, p->m_isDart && !p->m_isDashing);
         if (p->m_controlsDisabled && !p->m_isDashing) return;
         bool touching = false;
         auto contact = [&](GameObject* o) {
@@ -340,7 +340,7 @@ class $modify(OneBotPause, PauseLayer) {
         add("Learn", -68.f, menu_selector(OneBotPause::learn), "GJ_button_01.png");
         add("Replay", 0.f, menu_selector(OneBotPause::replay), "GJ_button_05.png");
         add("Stop", 68.f, menu_selector(OneBotPause::halt), "GJ_button_06.png");
-        std::string status = "OneBot 0.3  OFF";
+        std::string status = "OneBot 0.3.1  OFF";
         if (bot.owner && bot.owner == PlayLayer::get()) {
             status = bot.stalled ? "OneBot PAUSED" :
                      (bot.mode == Mode::Learn ? "OneBot LEARN" : "OneBot REPLAY");
