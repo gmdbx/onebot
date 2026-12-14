@@ -1,4 +1,5 @@
 #include "planner.hpp"
+#include "lookahead.hpp"
 #include <Geode/Geode.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
@@ -36,10 +37,108 @@ Kind form(PlayerObject* p) {
     return Kind::Tap;
 }
 
+bool isOrb(GameObjectType type) {
+    using T = GameObjectType;
+    switch (type) {
+        case T::YellowJumpRing: case T::PinkJumpRing: case T::RedJumpRing:
+        case T::GreenRing: case T::GravityRing: case T::DropRing:
+        case T::DashRing: case T::GravityDashRing: case T::SpiderOrb:
+        case T::CustomRing: case T::TeleportOrb: return true;
+        default: return false;
+    }
+}
+
+bool active(GameObject* o) {
+    return o && !o->m_isGroupDisabled && !o->m_isGroupDisabledTemp &&
+           !o->m_isDisabled && !o->m_isNoTouch;
+}
+
+// Index once. Use array indices, not retained pointers to level objects.
+struct SceneIndex {
+    struct Entry { float x; unsigned index; int id; };
+    std::vector<Entry> entries;
+    int previousTick = -1;
+    float previousX = 0.f;
+    float speed = 1.30f;
+    void build(PlayLayer* layer) {
+        entries.clear();
+        auto objects = layer->m_objects;
+        if (!objects) return;
+        for (unsigned i = 0; i < objects->count(); ++i) {
+            auto o = static_cast<GameObject*>(objects->objectAtIndex(i));
+            if (!o) continue;
+            auto type = o->m_objectType;
+            if (type != GameObjectType::Solid && type != GameObjectType::Hazard &&
+                type != GameObjectType::AnimatedHazard && !isOrb(type)) continue;
+            float x = o->getPositionX();
+            if (std::isfinite(x)) entries.push_back({x, i, o->m_uniqueID});
+        }
+        std::sort(entries.begin(), entries.end(), [](auto a, auto b) { return a.x < b.x; });
+    }
+
+    void scan(PlayLayer* layer, Planner& planner, int tick) {
+        auto p = layer->m_player1;
+        float x = p->getPositionX(), y = p->getPositionY();
+        if (previousTick >= 0 && tick > previousTick) {
+            auto delta = std::abs(x - previousX) / (tick - previousTick);
+            if (delta > .45f && delta < 3.f) speed = delta;
+        } else speed = 1.30f;
+        previousTick = tick;
+        previousX = x;
+        if (p->m_controlsDisabled || p->m_isDashing) return;
+        bool touching = false;
+        auto contact = [&](GameObject* o) {
+            if (!active(o) || !isOrb(o->m_objectType)) return;
+            if (std::abs(o->getPositionX() - x) > 85.f ||
+                std::abs(o->getPositionY() - y) > 85.f) return;
+            touching = true;
+            bool dash = o->m_objectType == GameObjectType::DashRing ||
+                        o->m_objectType == GameObjectType::GravityDashRing;
+            planner.touch(tick, o->m_uniqueID, dash, p->m_usedRings.contains(o->m_uniqueID));
+        };
+        // Actual contacts include moving orbs, even far from their initial positions.
+        if (auto rings = p->m_touchingRings) {
+            for (unsigned i = 0; i < rings->count(); ++i)
+                contact(static_cast<GameObject*>(rings->objectAtIndex(i)));
+        }
+        auto objects = layer->m_objects;
+        if (!objects || p->m_isSideways) return;
+        bool ground = p->m_isOnGround && !p->m_isOnSlope && !p->m_isShip &&
+                      !p->m_isDart && !p->m_isBird && !p->m_isBall &&
+                      !p->m_isSpider && !p->m_isSwing && planner.canJump(tick);
+        Lookahead view{speed, p->m_vehicleSize < .85f ? 9.f : 15.f};
+        float reach = ground ? 220.f : 55.f;
+        auto it = std::lower_bound(entries.begin(), entries.end(), x - reach,
+            [](Entry const& e, float v) { return e.x < v; });
+        for (; it != entries.end() && it->x <= x + reach; ++it) {
+            if (it->index >= objects->count()) continue;
+            auto o = static_cast<GameObject*>(objects->objectAtIndex(it->index));
+            if (!active(o) || it->id != o->m_uniqueID) continue;
+            if (isOrb(o->m_objectType)) {
+                if (ground) view.orb((o->getPositionX() - x) * (p->m_isGoingLeft ? -1.f : 1.f),
+                                     (o->getPositionY() - y) * (p->m_isUpsideDown ? -1.f : 1.f));
+                // Some contacts exist only between two calls to processCommands.
+                if (std::abs(o->getPositionX() - x) <= 17.f &&
+                    std::abs(o->getPositionY() - y) <= 21.f) contact(o);
+                continue;
+            }
+            if (!ground || o->m_isPassable) continue;
+            auto const& box = o->getObjectRect();
+            float left = box.getMinX() - x, right = box.getMaxX() - x;
+            float low = box.getMinY() - y, high = box.getMaxY() - y;
+            if (p->m_isGoingLeft) { std::swap(left, right); left = -left; right = -right; }
+            if (p->m_isUpsideDown) { std::swap(low, high); low = -low; high = -high; }
+            view.obstacle(left, right, low, high, o->m_objectType == GameObjectType::Solid);
+        }
+        if (ground && !touching && view.jump()) planner.obstacle(tick, p->m_isRobot);
+    }
+};
+
 struct Session {
     PlayLayer* owner = nullptr;
     Mode mode = Mode::Off;
     Planner planner;
+    SceneIndex scene;
     Cursor cursor;
     std::string fileName;
     int tick = -1;
@@ -68,6 +167,7 @@ struct Session {
         }
         tick = -1;
         cursor = {};
+        scene.previousTick = -1;
         if (mode == Mode::Learn) planner.plan();
         else planner.trial = planner.best.edges;
         running = true;
@@ -97,6 +197,7 @@ struct Session {
             notice("OneBot: already solved. Use Replay");
             return false;
         }
+        if (request == Mode::Learn) scene.build(p);
         mode = request;
         owner = p;
         return true;
@@ -116,6 +217,7 @@ struct Session {
             notice("OneBot: replay finished");
             return;
         }
+        if (mode == Mode::Learn) scene.scan(owner, planner, tick);
         cursor.advance(planner.trial, tick, [this](bool down) { press(down); });
     }
     void finish(bool won) {
@@ -133,6 +235,15 @@ struct Session {
             if (won) notice("OneBot: complete macro saved!");
         }
         if (won) stop();
+        else if (planner.stale >= Planner::maxStale) {
+            auto layer = owner;
+            stop();
+            Loader::get()->queueInMainThread([layer] {
+                if (PlayLayer::get() != layer || !layer || layer->m_isPaused) return;
+                layer->pauseGame(false);
+                notice("OneBot: search paused. Best macro kept", true);
+            });
+        }
     }
 };
 Session bot;
@@ -194,6 +305,9 @@ class $modify(OneBotPause, PauseLayer) {
         if (bot.owner && bot.owner == PlayLayer::get()) {
             status += bot.mode == Mode::Learn ? "  Learn" : "  Replay";
             status += fmt::format("  Best {:.2f}s", bot.planner.best.ticks / 240.);
+            if (bot.mode == Mode::Learn)
+                status += fmt::format("  Try {}  Stuck {}/{}", bot.planner.attempts,
+                                      bot.planner.stale, Planner::maxStale);
         }
         auto label = CCLabelBMFont::create(status.c_str(), "goldFont.fnt");
         label->setScale(.42f);
