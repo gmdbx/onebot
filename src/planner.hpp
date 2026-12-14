@@ -101,6 +101,13 @@ class Planner {
     int nextDelay = 2;
     bool observed = false;
     int waveStart = -1, bestWaveStart = -1;
+    struct WaveRoute {
+        std::size_t keep;
+        std::uint64_t prefixHash;
+        int turn, impact;
+    };
+    std::vector<WaveRoute> routes;
+    std::optional<WaveRoute> probe;
     struct Ground {
         bool cube = false;
         int landed = -1;
@@ -116,9 +123,10 @@ class Planner {
     int sample(int low, int high) {
         return std::uniform_int_distribution<int>(low, high)(rng);
     }
-    static std::uint64_t signature(std::vector<int> const& edges) {
+    static std::uint64_t signature(std::vector<int> const& edges, std::size_t n = SIZE_MAX) {
         std::uint64_t h = 14695981039346656037ull;
-        for (auto t : edges) h = (h ^ unsigned(t)) * 1099511628211ull;
+        for (std::size_t i=0; i<std::min(edges.size(),n); ++i)
+            h = (h ^ unsigned(edges[i])) * 1099511628211ull;
         return h;
     }
     void tap(int tick, int length) {
@@ -262,7 +270,7 @@ class Planner {
             // A late tap just before impact may still be near the foot of
             // the obstacle. Try wider offsets first, then refine by one tick.
             if (lead <= 13 && bestFloor.last >= e[last]-2) {
-                for (int d : {9, 17, 26, 6, 12, 21, 33})
+                for (int d : {35, 9, 17, 26, 6, 12, 21})
                     if (shift(-d, 0)) return true;
             }
             // Moving the approach can put the cube on top of a ledge,
@@ -307,6 +315,28 @@ class Planner {
         return false;
     }
 
+    // Keep near misses long enough to extend a different line through a fork.
+    // Store only the changed turn and the fingerprint of its unchanged prefix.
+    void rememberRoute(int ticks) {
+        if (!probe || waveStart < 0 || ticks < best.ticks-42 ||
+            probe->turn < waveStart || ticks-probe->turn < 8 ||
+            trial.size() != probe->keep+1 || trial.back() != probe->turn ||
+            signature(trial,probe->keep) != probe->prefixHash) return;
+        probe->impact = ticks-1;
+        for (auto& r : routes) {
+            if (r.keep == probe->keep && r.prefixHash == probe->prefixHash &&
+                std::abs(r.turn-probe->turn) < 3) {
+                if (r.impact < probe->impact) r = *probe;
+                return;
+            }
+        }
+        routes.push_back(*probe);
+        std::sort(routes.begin(), routes.end(), [](auto const& a, auto const& b) {
+            return a.impact > b.impact;
+        });
+        if (routes.size() > 8) routes.pop_back();
+    }
+
     // A wave changes slope on either edge. Plan a single turn first,
     // then move the previous turn if the corridor needs a different height.
     bool steerWave() {
@@ -322,11 +352,37 @@ class Planner {
             trial.push_back(t);
             if (second != -1) trial.push_back(second);
             autoFrom = trial.back()+1;
-            return fresh();
+            if (!fresh()) return false;
+            if (second == -1) probe = WaveRoute{keep, signature(e,keep), t, -1};
+            return true;
         };
         auto n = e.size();
+        auto extend = [&] {
+            for (int lead : {5, 10, 3, 15, 8, 2, 20, 12})
+                for (auto const& r : routes)
+                    if (r.keep <= n && r.turn >= floorTick &&
+                        signature(e,r.keep) == r.prefixHash &&
+                        turn(r.keep,r.turn,r.impact-lead)) return true;
+            return false;
+        };
+        // Discard a cluster of last-second corrections together. A long
+        // diagonal may need a turn well before the final point of impact.
+        auto rewind = [&](int lead) {
+            int t = impact-lead;
+            if (t < floorTick) return false;
+            auto it = std::lower_bound(e.begin(),e.end(),std::max(floorTick,t-2));
+            return turn(std::size_t(it-e.begin()), t);
+        };
+        if (stale > 3 && stale % 3 == 2 && extend()) return true;
+        if (stale >= 4 && stale % 2 == 0) {
+            for (int lead : {32, 16, 24, 38, 9, 28, 44, 34, 20, 50, 12})
+                if (rewind(lead)) return true;
+        }
         for (int lead : {5, 9, 3, 14, 2, 7, 1, 11, 18, 22})
             if (turn(n,impact-lead)) return true;
+        if (extend()) return true;
+        for (int lead=3; lead<=52; ++lead)
+            if (rewind(lead)) return true;
         if (n && e.back() >= floorTick) {
             for (int d = 1; d <= 12; ++d)
                 if (turn(n-1,e.back()+d) || turn(n-1,e.back()-d)) return true;
@@ -334,8 +390,6 @@ class Planner {
                 for (int lead : {4, 8, 2, 12})
                     if (turn(n-1,e.back()+d,impact-lead)) return true;
         }
-        for (int lead=1; lead<=44; ++lead)
-            if (turn(n,impact-lead)) return true;
         return false;
     }
 
@@ -407,6 +461,7 @@ public:
     void plan() {
         floor = {};
         waveStart = -1;
+        probe.reset();
         contacts.clear();
         dash = {};
         freePress = timedPress = -1;
@@ -555,6 +610,7 @@ public:
         const bool rescan = !observed;
         observed = true;
         if (ticks <= best.ticks && !won) {
+            if (kind == Kind::Flight) rememberRoute(ticks);
             if (rescan) {
                 bestFloor = floor;
                 bestWaveStart = waveStart;
@@ -572,7 +628,9 @@ public:
             anchor = ticks;
             stale = 0;
             tried.clear();
+            routes.clear();
         } else ++stale;
+        if (waveStart < 0) routes.clear();
         best.ticks = ticks;
         best.complete = won;
         best.kind = kind;

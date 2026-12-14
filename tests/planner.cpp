@@ -272,6 +272,10 @@ static void recoveryTests() {
     late.observeGround(593,true,true);
     late.finish(600,Kind::Tap,false);
     late.plan();
+    assert((late.trial == std::vector<int>{490,495,558,563}));
+    late.observeGround(558,true,true);
+    late.finish(590,Kind::Tap,false);
+    late.plan();
     assert((late.trial == std::vector<int>{490,495,584,589}));
 
     // Wave turns can be either press or release. Never move the entry.
@@ -290,6 +294,24 @@ static void recoveryTests() {
             wave.finish(400,Kind::Flight,false);
         }
         assert(wave.attempts == 3 && wave.trial.back() == 390);
+    }
+
+    // At a fork the alternate line initially dies earlier. Turning again
+    // on that line must work even when the record ends in several tiny taps.
+    for (int loss : {0, 7, 17}) {
+        Planner fork;
+        fork.best = *Macro::decode("ONEBOT1 240 801 0 2 510 515 730 789 792 793 796");
+        auto original = fork.best.encode();
+        for (int i=0; i<16 && !fork.best.complete; ++i) {
+            fork.plan();
+            fork.observeGround(700,false,false,true);
+            assert(fork.best.encode() == original);
+            bool alternate = fork.trial == std::vector<int>{510,515,730,768};
+            bool pass = fork.trial == std::vector<int>{510,515,730,768,795-loss};
+            fork.finish(pass ? 900 : alternate ? 801-loss : i ? 750 : 801,
+                        Kind::Flight,pass);
+        }
+        assert(fork.best.complete);
     }
 }
 
