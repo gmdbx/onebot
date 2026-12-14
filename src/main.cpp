@@ -161,10 +161,10 @@ class $modify(OneBotPlay, PlayLayer) {
 class $modify(OneBotGame, GJBaseGameLayer) {
     void processCommands(float dt, bool half, bool last) {
         GJBaseGameLayer::processCommands(dt, half, last);
-        if (bot.owner == this) bot.step();
+        if (bot.owner == static_cast<GJBaseGameLayer*>(this)) bot.step();
     }
     void handleButton(bool down, int button, bool p1) {
-        if (bot.owner == this && bot.running && !bot.injecting && button == 1 && p1) {
+        if (bot.owner == static_cast<GJBaseGameLayer*>(this) && bot.running && !bot.injecting && button == 1 && p1) {
             if (!down) return; // ignore stale releases from the previous attempt
             bot.stop();
             notice("OneBot: manual control");
