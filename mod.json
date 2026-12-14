@@ -4,7 +4,7 @@
   "id": "gmdbx.onebot",
   "name": "OneBot",
   "developer": "gmdbx",
-  "version": "v0.2.1",
+  "version": "v0.3.0",
   "description": "Learn a single-button macro by trial and error, then replay it from the start.",
   "links": { "source": "https://github.com/gmdbx/onebot" }
 }

@@ -50,9 +50,12 @@ struct Macro {
 struct Cursor {
     std::size_t next = 0;
     bool held = false;
+    int lastSent = -1;
     template<class Emit>
     void advance(std::vector<int> const& edges, int tick, Emit emit) {
-        while (next < edges.size() && edges[next] <= tick) {
+        // A delayed callback must not deliver down + up in one physics step.
+        if (tick > lastSent && next < edges.size() && edges[next] <= tick) {
+            lastSent = tick;
             ++next;
             held = !held;
             emit(held);
@@ -97,6 +100,17 @@ class Planner {
     int nextOrb = -1;
     int nextDelay = 2;
     bool observed = false;
+    struct Ground {
+        bool cube = false;
+        int landed = -1;
+        int last = -1;
+    } floor, bestFloor;
+
+    int protectedTick() const {
+        if (bestDash.forcedStop && bestDash.end >= 0 && best.ticks - bestDash.end > 165)
+            return bestDash.end + 1;
+        return 0;
+    }
 
     int sample(int low, int high) {
         return std::uniform_int_distribution<int>(low, high)(rng);
@@ -129,6 +143,7 @@ class Planner {
         return tried.insert(key).second;
     }
     bool changeOrb(Contact const& c, int delay, int hold = 0, int follow = -1) {
+        if (c.first < protectedTick()) return false;
         prefix(c.first);
         if (follow >= 0) {
             nextOrb = guide.back().id;
@@ -150,7 +165,7 @@ class Planner {
         return fresh();
     }
     bool changeJump(int start, int length, int cut) {
-        if (start < 0 || start >= best.ticks) return false;
+        if (start < protectedTick() || cut < protectedTick() || start >= best.ticks) return false;
         prefix(std::min(start, cut));
         // If a hold was cut here, that release alone is the variation.
         if (trial.empty() || trial.back() < start) tap(start, length);
@@ -199,6 +214,68 @@ class Planner {
         return false;
     }
 
+    // A grounded cube cannot change its arc with mid-air taps. Search individual
+    // take-off ticks, including pairs when the first landing constrains the second.
+    bool preciseCube() {
+        if (!bestFloor.cube || best.kind != Kind::Tap || bestFloor.last < 0 ||
+            best.ticks - bestFloor.last > 155) return false;
+        if (!guide.empty() && best.ticks - guide.back().last <= 112) return false;
+        auto const& e = best.edges;
+        int lower = std::max(protectedTick(), best.ticks - 330);
+        int last = int(e.size()) - 1;
+        if (last % 2 != 0) --last;
+        auto basic = [&](int i) {
+            if (i < 0 || e[i] < lower || e[i] == bestDash.press) return false;
+            if (i + 1 < int(e.size()) && e[i+1] - e[i] > 28) return false;
+            for (auto const& c : guide) if (c.press == e[i]) return false;
+            return true;
+        };
+        bool recent = basic(last) && best.ticks - e[last] <= 142;
+        auto atGround = [&](int tick) {
+            if (tick < lower || tick < bestFloor.landed || tick > bestFloor.last) return false;
+            if (!e.empty() && tick <= e.back()) return false;
+            return changeJump(tick, 5, tick);
+        };
+        if (!recent || bestFloor.landed > e[last]+6) {
+            // New obstacle, or a very short landing between spikes.
+            for (int lead : {32, 23, 42, 16, 10})
+                if (atGround(best.ticks-lead)) return true;
+            if (atGround(bestFloor.landed) || atGround(bestFloor.last)) return true;
+        }
+        if (recent) {
+            auto shift = [&](int a, int b) {
+                int begin = b ? last-2 : last;
+                if (b && !basic(begin)) return false;
+                int firstTick = e[begin] + (b ? b : a);
+                if (firstTick < lower || (begin && e[begin-1] >= firstTick)) return false;
+                int endTick = e[last]+a;
+                if (endTick >= best.ticks || (b && firstTick + 5 >= endTick)) return false;
+                prefix(e[begin]);
+                if (b) tap(firstTick, 5);
+                tap(endTick, 5);
+                autoFrom = endTick+1;
+                jumpAfter = endTick+12;
+                return fresh();
+            };
+            for (int d = 1; d <= 24; ++d) {
+                if (shift(-d,0) || shift(d,0)) return true;
+                if (d == 2) {
+                    prefix(e[last]);
+                    jumpAfter = e[last]+55;
+                    if (fresh()) return true;
+                }
+                if (d <= 12 && basic(last-2) && e[last]-e[last-2] <= 145) {
+                    if (shift(-d,-d) || shift(d,d)) return true;
+                    if (d <= 6 && (shift(0,-d) || shift(0,d))) return true;
+                }
+            }
+        }
+        // Sweep every possible grounded tick, not additional taps in free fall.
+        for (int t = std::max(bestFloor.landed, best.ticks-75); t <= bestFloor.last; ++t)
+            if (atGround(t)) return true;
+        return false;
+    }
+
     bool choose() {
         int length = best.kind == Kind::Tap ? 5 : best.kind == Kind::Hold ? 54 : 38;
         auto jump = [&](int lead) {
@@ -209,7 +286,7 @@ class Planner {
         auto orb = [&](int index, int delay, int hold = 0) {
             if (int(guide.size()) <= index) return false;
             auto const& c = guide[guide.size() - index - 1];
-            if (best.ticks - c.last > 380 || (hold && !c.dash)) return false;
+            if (c.first < protectedTick() || best.ticks - c.last > 380 || (hold && !c.dash)) return false;
             return changeOrb(c, delay, hold);
         };
         if (orb(0, 9) || orb(0, -1) || orb(0, 0) || jump(42) || orb(0, 17) ||
@@ -232,7 +309,7 @@ class Planner {
                 if (c.press == best.edges[i]) ring = true;
             if (!ring) { lastDown = best.edges[i]; break; }
         }
-        if (lastDown >= 0) {
+        if (lastDown >= protectedTick()) {
             for (int shift : {-9, 9, -19, 19, -4, 4})
                 if (changeJump(lastDown + shift, length, lastDown)) return true;
             prefix(lastDown);
@@ -247,7 +324,15 @@ class Planner {
     }
 
 public:
-    static constexpr int maxStale = 96;
+    static constexpr int maxStale = 160;
+    void observeGround(int tick, bool cube, bool grounded) {
+        floor.cube = cube;
+        if (cube && grounded) {
+            if (floor.last < 0 || floor.last < tick - 1) floor.landed = tick;
+            floor.last = tick;
+        }
+    }
+    int lastGround() const { return floor.last; }
     int stale = 0;
     int attempts = 0;
     Macro best;
@@ -255,6 +340,7 @@ public:
     explicit Planner(unsigned seed = 42) : rng(seed) {}
 
     void plan() {
+        floor = {};
         contacts.clear();
         dash = {};
         freePress = timedPress = -1;
@@ -282,10 +368,12 @@ public:
         }
         // Interleave entry and jump changes so a solved dash cannot monopolize search.
         if (stale % 3 != 2 && (stale < 16 || stale % 5 != 0) && chooseRelease()) return;
+        if ((stale < 10 || stale % 4 != 3) && preciseCube()) return;
         if ((stale < 16 || stale % 5 != 0) && choose()) return;
+        if (preciseCube()) return;
         // Backtrack progressively. Random proposals are checked before use.
         for (int tries = 0; tries < 48; ++tries) {
-            int t = sample(std::max(0, best.ticks - std::min(900, 165 + stale * 9)), best.ticks - 1);
+            int t = sample(std::max(protectedTick(), best.ticks - std::min(900, 165 + stale * 9)), best.ticks - 1);
             prefix(t);
             if (trial.empty() || trial.back() < t) tap(t, sample(2, 77));
             autoFrom = t + 1;
@@ -401,6 +489,7 @@ public:
         observed = true;
         if (ticks <= best.ticks && !won) {
             if (rescan) {
+                bestFloor = floor;
                 guide = contacts;
                 bestDash = dash;
                 // The old release may have survived longer than the new full hold.
@@ -422,6 +511,7 @@ public:
         best.edges.assign(trial.begin(), std::lower_bound(trial.begin(), trial.end(), ticks));
         guide = contacts;
         bestDash = dash;
+        bestFloor = floor;
         if (dash.press < 0 || (dash.end >= 0 && ticks - dash.end > 165)) {
             dashTried.clear();
             crashPress = -1;

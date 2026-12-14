@@ -207,7 +207,47 @@ static void stallTests() {
     assert(!slow.stale);
 }
 
+static void precisionTests() {
+    // At 25x several physics callbacks may share one rendered frame.
+    // Repeated callbacks do not create taps. A skipped tick cannot collapse a tap.
+    Cursor cursor;
+    std::vector<int> events{31,35,51,55}, delivered;
+    for (int tick : {0, 30, 36, 36, 37, 51, 51, 55}) {
+        cursor.advance(events, tick, [&](bool){ delivered.push_back(tick); });
+    }
+    assert((delivered == std::vector<int>{36,37,51,55}) && !cursor.held);
+
+    for (int offset : {-3, -1, 1, 2, 5, -12}) {
+        Planner search;
+        search.best = *Macro::decode("ONEBOT1 240 1040 0 0 220 475 658 663 790 795 860 865 967 972");
+        auto prefix = search.best.edges;
+        for (int i = 0; i < Planner::maxStale && !search.best.complete; ++i) {
+            search.plan();
+            for (int t = 950; t <= 967; ++t) search.observeGround(t,true,true);
+            search.observeGround(1039,true,false);
+            bool pass = search.trial.size() == prefix.size() && search.trial[8] == 967+offset &&
+                        std::equal(prefix.begin(),prefix.begin()+8,search.trial.begin());
+            search.finish(pass ? 1300 : 1040,Kind::Tap,pass);
+        }
+        assert(search.best.complete);
+    }
+    Planner pair;
+    pair.best = *Macro::decode("ONEBOT1 240 1040 0 0 220 475 658 663 790 795 860 865 967 972");
+    for (int i=0; i<Planner::maxStale; ++i) {
+        pair.plan();
+        assert(pair.trial[0]==220 && pair.trial[1]==475);
+        pair.dashFrame(221,true,37,1);
+        pair.dashFrame(475,false,37,1);
+        pair.observeGround(967,true,true);
+        pair.observeGround(1039,true,false);
+        if (pair.trial.size() == 10 && pair.trial[6] == 857 && pair.trial[8] == 964) break;
+        pair.finish(1040,Kind::Tap,false);
+    }
+    assert(pair.attempts < 30);
+}
+
 int main() {
+    precisionTests();
     dashTests();
     sceneTests();
     orbTests();

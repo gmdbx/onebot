@@ -87,6 +87,9 @@ struct SceneIndex {
         previousX = x;
         auto source = p->m_isDashing && p->m_dashRing ? p->m_dashRing->m_uniqueID : -1;
         planner.dashFrame(tick, p->m_isDashing, source, sent);
+        bool cube = !p->m_isDashing && !p->m_isShip && !p->m_isDart && !p->m_isBird &&
+                    !p->m_isBall && !p->m_isSpider && !p->m_isSwing && !p->m_isRobot;
+        planner.observeGround(tick, cube, p->m_isOnGround);
         if (p->m_controlsDisabled && !p->m_isDashing) return;
         bool touching = false;
         auto contact = [&](GameObject* o) {
@@ -146,6 +149,9 @@ struct Session {
     Cursor cursor;
     std::string fileName;
     int tick = -1;
+    int skipped = 0, late = 0;
+    std::vector<int> emitted;
+    bool stalled = false;
     bool running = false;
     bool injecting = false;
 
@@ -161,15 +167,19 @@ struct Session {
     }
     void stop() {
         release();
+        stalled = false;
         mode = Mode::Off;
         owner = nullptr;
     }
     void restart() {
+        if (stalled) return;
         if (!supported(owner)) {
             stop();
             return;
         }
         tick = -1;
+        skipped = late = 0;
+        emitted.clear();
         cursor = {};
         scene.previousTick = -1;
         if (mode == Mode::Learn) planner.plan();
@@ -177,6 +187,14 @@ struct Session {
         running = true;
     }
     bool start(PlayLayer* p, Mode request) {
+        if (request == Mode::Learn && mode == Mode::Learn && p == owner && supported(p)
+            && filename(p->m_level) == fileName) {
+            // Continue a paused search without throwing away tried timings.
+            release();
+            if (stalled) planner.stale = 0;
+            stalled = false;
+            return true;
+        }
         stop();
         if (!supported(p)) {
             notice("OneBot: use Classic from 0%, one player, no Practice", true);
@@ -215,6 +233,7 @@ struct Session {
         if (time >= limit / 240.0) { stop(); return; }
         int now = static_cast<int>(std::lround(time * 240.0));
         if (now <= tick) return;
+        if (tick >= 0) skipped += now - tick - 1;
         tick = now;
         if (mode == Mode::Replay && tick >= planner.best.ticks) {
             stop();
@@ -222,16 +241,26 @@ struct Session {
             return;
         }
         if (mode == Mode::Learn) scene.scan(owner, planner, tick, cursor.next);
-        cursor.advance(planner.trial, tick, [this](bool down) { press(down); });
+        cursor.advance(planner.trial, tick, [this](bool down) {
+            if (planner.trial[cursor.next-1] != tick) ++late;
+            emitted.push_back(tick);
+            press(down);
+        });
     }
-    void finish(bool won) {
+    void finish(bool won, int objectId = -1) {
         if (!running) return;
         release();
         if (mode == Mode::Replay) { stop(); return; }
+        // Save the inputs actually delivered to GD, even if the level clock jumped.
+        planner.trial = emitted;
+        auto at = [&](std::size_t n) { return emitted.size() >= n ? emitted[emitted.size()-n] : -1; };
         auto const& dash = planner.lastDash();
-        if (dash.press >= 0 && (dash.active() || tick - dash.end < 165)) {
-            log::info("OneBot dash: press {}, end {}, result {}, tick {}", dash.press, dash.end,
-                      dash.active() ? "holding" : dash.forcedStop ? "game stop" : "release", tick);
+        if (auto player = owner->m_player1) {
+            log::info("OneBot try {}: tick {} xy {:.1f},{:.1f} object {} ground {} "
+                      "tail {} {} {} {} dash {} {} gaps {} late {}",
+                      planner.attempts, tick, player->getPositionX(), player->getPositionY(),
+                      objectId, planner.lastGround(), at(4), at(3), at(2), at(1),
+                      dash.press, dash.end, skipped, late);
         }
         if (owner->m_player1 && planner.finish(tick + 1, form(owner->m_player1), won)) {
             auto path = Mod::get()->getSaveDir() / fileName;
@@ -246,11 +275,11 @@ struct Session {
         if (won) stop();
         else if (planner.stale >= Planner::maxStale) {
             auto layer = owner;
-            stop();
+            stalled = true;
             Loader::get()->queueInMainThread([layer] {
                 if (PlayLayer::get() != layer || !layer || layer->m_isPaused) return;
                 layer->pauseGame(false);
-                notice("OneBot: search paused. Best macro kept", true);
+                notice("OneBot paused. Press Learn to continue", true);
             });
         }
     }
@@ -265,8 +294,9 @@ class $modify(OneBotPlay, PlayLayer) {
         if (bot.owner == this) bot.restart();
     }
     void destroyPlayer(PlayerObject* player, GameObject* cause) {
+        int objectId = (bot.owner == this && cause) ? cause->m_objectID : -1;
         PlayLayer::destroyPlayer(player, cause);
-        if (bot.owner == this && player && player->m_isDead) bot.finish(false);
+        if (bot.owner == this && player && player->m_isDead) bot.finish(false, objectId);
     }
     void levelComplete() {
         if (bot.owner == this) bot.finish(true);
@@ -310,17 +340,18 @@ class $modify(OneBotPause, PauseLayer) {
         add("Learn", -68.f, menu_selector(OneBotPause::learn), "GJ_button_01.png");
         add("Replay", 0.f, menu_selector(OneBotPause::replay), "GJ_button_05.png");
         add("Stop", 68.f, menu_selector(OneBotPause::halt), "GJ_button_06.png");
-        std::string status = "OneBot";
+        std::string status = "OneBot 0.3  OFF";
         if (bot.owner && bot.owner == PlayLayer::get()) {
-            status += bot.mode == Mode::Learn ? "  Learn" : "  Replay";
+            status = bot.stalled ? "OneBot PAUSED" :
+                     (bot.mode == Mode::Learn ? "OneBot LEARN" : "OneBot REPLAY");
             status += fmt::format("  Best {:.2f}s", bot.planner.best.ticks / 240.);
             if (bot.mode == Mode::Learn)
                 status += fmt::format("  Try {}  Stuck {}/{}", bot.planner.attempts,
                                       bot.planner.stale, Planner::maxStale);
         }
         auto label = CCLabelBMFont::create(status.c_str(), "goldFont.fnt");
-        label->setScale(.42f);
-        label->setPosition({0.f, 19.f});
+        label->setScale(.34f);
+        label->setPosition({0.f, -14.f});
         menu->addChild(label);
         addChild(menu, 100);
     }
