@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdio>
 #include <algorithm>
 #include <array>
 #include <cstdint>
