@@ -1,0 +1,10 @@
+{
+  "geode": "6.1.0",
+  "gd": { "win": "2.2091" },
+  "id": "gmdbx.onebot",
+  "name": "OneBot",
+  "developer": "gmdbx",
+  "version": "v0.1.0",
+  "description": "Learn a single-button macro by trial and error, then replay it from the start.",
+  "links": { "source": "https://github.com/gmdbx/onebot" }
+}
