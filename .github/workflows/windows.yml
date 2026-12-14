@@ -1,0 +1,30 @@
+name: OneBot Windows
+on:
+  workflow_dispatch:
+  push:
+    paths: ['src/**', 'tests/**', 'mod.json', 'CMakeLists.txt']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test macro planner
+        run: |
+          clang++ -std=c++23 -Wall -Wextra tests/planner.cpp -o check.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./check.exe
+      - uses: geode-sdk/build-geode-mod@dce36b35e1c3d9d8af92347760b12eba3caf4004
+        id: geode
+        with:
+          target: Win64
+          bindings-ref: 67bdd1c0573c53933a6e2806b470efee2e7a10b4
+      - uses: actions/upload-artifact@v6
+        with:
+          name: OneBot-Windows
+          path: ${{ steps.geode.outputs.build-output }}/gmdbx.onebot.geode
+          if-no-files-found: error
