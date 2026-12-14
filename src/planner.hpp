@@ -65,9 +65,27 @@ struct Contact {
     bool dash;
     int press = -1;
     bool consumed = false;
+    bool retried = false;
+};
+
+struct DashRun {
+    int id = -1;
+    int press = -1;
+    int end = -1;
+    bool automatic = false;
+    bool forcedStop = false;
+    bool active() const { return press >= 0 && end < 0; }
 };
 
 class Planner {
+    DashRun dash, bestDash;
+    int freePress = -1;
+    int timedPress = -1;
+    int knownCrash = -1;
+    int crashPress = -1;
+    std::unordered_set<std::uint64_t> dashTried;
+    static constexpr int activationWindow = 6;
+
     std::mt19937 rng;
     std::unordered_set<std::uint64_t> tried;
     std::vector<Contact> contacts, guide;
@@ -101,6 +119,7 @@ class Planner {
         nextDelay = 2;
         jumpAfter = 0;
         autoFrom = cut;
+        freePress = timedPress = -1;
     }
     bool fresh() {
         auto key = signature(trial);
@@ -124,7 +143,8 @@ class Planner {
             int t = c.first + delay;
             if (!trial.empty()) t = std::max(t, trial.back() + 1);
             if (t >= best.ticks || (t == c.press && !hold && nextOrb == -1)) return false;
-            tap(t, hold ? hold : (c.dash ? 54 : 4));
+            tap(t, hold ? hold : (c.dash ? activationWindow : 4));
+            if (c.dash && !hold) freePress = t;
             autoFrom = t + 1;
         }
         return fresh();
@@ -137,6 +157,46 @@ class Planner {
         autoFrom = start + 1;
         jumpAfter = start + 10;
         return fresh();
+    }
+
+    // Keep the original entry and solve for release independently. If the
+    // player hit a wall mid-dash, later releases on this path cannot help.
+    bool chooseRelease() {
+        int start = bestDash.press;
+        if (start < 0 || (bestDash.end >= 0 && best.ticks - bestDash.end > 165)) return false;
+        auto edge = std::lower_bound(best.edges.begin(), best.edges.end(), start);
+        if (edge == best.edges.end() || *edge != start || (edge - best.edges.begin()) % 2)
+            return false;
+        const int stop = bestDash.active() ? best.ticks : bestDash.end;
+        const int ceiling = crashPress == start ? knownCrash : limit;
+        auto tryAt = [&](int t) {
+            if (t <= start + 1 || t >= ceiling || t >= limit || t == stop) return false;
+            auto key = (std::uint64_t(start) << 32) | unsigned(t);
+            if (!dashTried.insert(key).second) return false;
+            prefix(start);
+            tap(start, t - start);
+            timedPress = start;
+            autoFrom = t + 1;
+            return true;
+        };
+        if (bestDash.active() || bestDash.forcedStop) {
+            for (int lead : {20, 36, 10, 52, 4, 28, 68, 14, 44, 80})
+                if (tryAt(stop - lead)) return true;
+            // Cover the full length of long corridors, then refine near impact.
+            for (int parts : {2, 4, 8, 16, 32}) {
+                for (int n = parts - 1; n >= 1; n -= 2)
+                    if (tryAt(start + (stop - start) * n / parts)) return true;
+            }
+        } else {
+            for (int offset : {24, -12, 48, 10, -26, 5, -5, 80, -40, 16, -18, 120})
+                if (tryAt(stop + offset)) return true;
+        }
+        // Refine around the longest surviving release, including one-tick windows.
+        for (int d = 1; d <= 48; ++d) {
+            if (tryAt(stop - d)) return true;
+            if (!bestDash.active() && !bestDash.forcedStop && tryAt(stop + d)) return true;
+        }
+        return false;
     }
 
     bool choose() {
@@ -196,6 +256,8 @@ public:
 
     void plan() {
         contacts.clear();
+        dash = {};
+        freePress = timedPress = -1;
         ignoreId = ignoreUntil = nextOrb = -1;
         nextDelay = 2;
         jumpAfter = 0;
@@ -205,9 +267,21 @@ public:
             trial = best.edges;
             anchor = best.ticks;
             autoFrom = std::max(0, best.ticks - 320);
-            if (!trial.empty()) autoFrom = std::max(autoFrom, trial.back() + 1);
+            if (!trial.empty()) {
+                autoFrom = std::max(autoFrom, trial.back() + 1);
+                // Old partial saves commonly ended with a fixed 54-tick dash.
+                // Only reconsider the last hold, only if the game confirms it.
+                auto last = trial.size() - 1;
+                if (best.ticks - trial.back() < 180) {
+                    if (trial.size() % 2) freePress = trial.back();
+                    else if (trial[last] - trial[last-1] == 54 || trial[last] - trial[last-1] == 22)
+                        freePress = trial[last-1];
+                }
+            }
             return;
         }
+        // Interleave entry and jump changes so a solved dash cannot monopolize search.
+        if (stale % 3 != 2 && (stale < 16 || stale % 5 != 0) && chooseRelease()) return;
         if ((stale < 16 || stale % 5 != 0) && choose()) return;
         // Backtrack progressively. Random proposals are checked before use.
         for (int tries = 0; tries < 48; ++tries) {
@@ -220,21 +294,72 @@ public:
         }
     }
 
+    DashRun const& lastDash() const { return dash; }
+
+    // Only inspect edges already sent to GD. A pending up-edge is provisional
+    // until the game actually enters dash mode. Never edit a replay or a prefix.
+    void dashFrame(int tick, bool active, int sourceId, std::size_t sent) {
+        if (!sent || sent > trial.size()) return;
+        if (active && !dash.active() && sent % 2) {
+            int down = trial[sent - 1];
+            if (sourceId < 0) {
+                for (auto it = contacts.rbegin(); it != contacts.rend(); ++it)
+                    if (it->dash && it->press == down) { sourceId = it->id; break; }
+            }
+            bool automatic = (down == freePress || down >= autoFrom) &&
+                             trial.size() <= sent + 1;
+            dash = {sourceId, down, -1, automatic};
+            if (automatic && trial.size() > sent) trial.pop_back();
+        }
+        if (!dash.active()) return;
+        if (!active || !(sent % 2)) {
+            bool held = sent % 2;
+            dash.end = held ? tick : trial[sent - 1];
+            dash.forcedStop = held;
+            if (held && (dash.automatic || dash.press == timedPress)) {
+                if (sent == trial.size()) trial.push_back(tick);
+                else if (trial[sent] > tick) trial[sent] = tick;
+                autoFrom = tick + 1;
+            }
+        }
+    }
+
     // Called before Cursor::advance, including during the preserved prefix.
     // The game can report the same contact on several successive physics ticks.
-    void touch(int tick, int id, bool dash, bool used) {
+    void touch(int tick, int id, bool isDash, bool used) {
+        if (dash.active()) {
+            // Transfer to the next orb with a real release before the next press.
+            if (dash.automatic && dash.id >= 0 && id != dash.id &&
+                !used && tick > dash.press + 2 && trial.size() % 2) {
+                trial.push_back(tick);
+                autoFrom = tick + 1;
+            }
+            return;
+        }
+        if (isDash && dash.id == id && dash.end >= 0 &&
+            tick - dash.end <= 30) return;
         Contact* c = nullptr;
         for (auto it = contacts.rbegin(); it != contacts.rend(); ++it) {
             if (it->id == id && tick - it->last <= 8) { c = &*it; break; }
         }
         if (!c) {
             if (contacts.size() == 12) contacts.erase(contacts.begin());
-            contacts.push_back({id, tick, tick, dash});
+            contacts.push_back({id, tick, tick, isDash});
             c = &contacts.back();
         }
         c->last = tick;
         c->consumed |= used;
-        if (c->press >= 0) return;
+        if (c->press >= 0) {
+            // A proximity hit can precede the real activation window.
+            if (isDash && !c->consumed && !c->retried && c->press == freePress &&
+                tick >= c->press + activationWindow + 1 && tick >= autoFrom &&
+                !trial.empty() && trial.back() < tick && trial.size() % 2 == 0) {
+                tap(tick, activationWindow);
+                c->press = freePress = tick;
+                c->retried = true;
+            }
+            return;
+        }
         auto edge = std::lower_bound(trial.begin(), trial.end(), c->first);
         if ((edge - trial.begin()) % 2 && edge != trial.end()) ++edge;
         if (edge != trial.end() && *edge <= tick) { c->press = *edge; return; }
@@ -248,7 +373,8 @@ public:
         }
         if (trial.size() % 2) { trial.push_back(tick); return; }
         if (tick < c->first + (nextOrb == id ? nextDelay : 2)) return;
-        tap(tick, dash ? 54 : 4);
+        tap(tick, isDash ? activationWindow : 4);
+        if (isDash) freePress = tick;
         c->press = tick;
         jumpAfter = tick + 10;
     }
@@ -265,10 +391,23 @@ public:
 
     bool finish(int ticks, Kind kind, bool won) {
         if (ticks <= 0 || ticks > limit || best.complete) return false;
+        if (dash.active() && !won) {
+            crashPress = dash.press;
+            knownCrash = ticks;
+        }
+        if (dash.press >= 0 && dash.end >= 0)
+            dashTried.insert((std::uint64_t(dash.press) << 32) | unsigned(dash.end));
         const bool rescan = !observed;
         observed = true;
         if (ticks <= best.ticks && !won) {
-            if (rescan) guide = contacts;
+            if (rescan) {
+                guide = contacts;
+                bestDash = dash;
+                // The old release may have survived longer than the new full hold.
+                if (dash.active() && !best.edges.empty() && best.edges.size() % 2 == 0 &&
+                    best.edges[best.edges.size()-2] == dash.press)
+                    bestDash.end = best.edges.back();
+            }
             ++stale;
             return false;
         }
@@ -282,6 +421,11 @@ public:
         best.kind = kind;
         best.edges.assign(trial.begin(), std::lower_bound(trial.begin(), trial.end(), ticks));
         guide = contacts;
+        bestDash = dash;
+        if (dash.press < 0 || (dash.end >= 0 && ticks - dash.end > 165)) {
+            dashTried.clear();
+            crashPress = -1;
+        }
         tried.insert(signature(best.edges));
         return true;
     }

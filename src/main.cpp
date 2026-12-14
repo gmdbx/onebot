@@ -76,7 +76,7 @@ struct SceneIndex {
         std::sort(entries.begin(), entries.end(), [](auto a, auto b) { return a.x < b.x; });
     }
 
-    void scan(PlayLayer* layer, Planner& planner, int tick) {
+    void scan(PlayLayer* layer, Planner& planner, int tick, std::size_t sent) {
         auto p = layer->m_player1;
         float x = p->getPositionX(), y = p->getPositionY();
         if (previousTick >= 0 && tick > previousTick) {
@@ -85,12 +85,16 @@ struct SceneIndex {
         } else speed = 1.30f;
         previousTick = tick;
         previousX = x;
-        if (p->m_controlsDisabled || p->m_isDashing) return;
+        auto source = p->m_isDashing && p->m_dashRing ? p->m_dashRing->m_uniqueID : -1;
+        planner.dashFrame(tick, p->m_isDashing, source, sent);
+        if (p->m_controlsDisabled && !p->m_isDashing) return;
         bool touching = false;
         auto contact = [&](GameObject* o) {
             if (!active(o) || !isOrb(o->m_objectType)) return;
             if (std::abs(o->getPositionX() - x) > 85.f ||
                 std::abs(o->getPositionY() - y) > 85.f) return;
+            if (p->m_isDashing && (std::abs(o->getPositionX() - x) > 25.f ||
+                                    std::abs(o->getPositionY() - y) > 25.f)) return;
             touching = true;
             bool dash = o->m_objectType == GameObjectType::DashRing ||
                         o->m_objectType == GameObjectType::GravityDashRing;
@@ -103,7 +107,7 @@ struct SceneIndex {
         }
         auto objects = layer->m_objects;
         if (!objects || p->m_isSideways) return;
-        bool ground = p->m_isOnGround && !p->m_isOnSlope && !p->m_isShip &&
+        bool ground = !p->m_isDashing && p->m_isOnGround && !p->m_isOnSlope && !p->m_isShip &&
                       !p->m_isDart && !p->m_isBird && !p->m_isBall &&
                       !p->m_isSpider && !p->m_isSwing && planner.canJump(tick);
         Lookahead view{speed, p->m_vehicleSize < .85f ? 9.f : 15.f};
@@ -217,13 +221,18 @@ struct Session {
             notice("OneBot: replay finished");
             return;
         }
-        if (mode == Mode::Learn) scene.scan(owner, planner, tick);
+        if (mode == Mode::Learn) scene.scan(owner, planner, tick, cursor.next);
         cursor.advance(planner.trial, tick, [this](bool down) { press(down); });
     }
     void finish(bool won) {
         if (!running) return;
         release();
         if (mode == Mode::Replay) { stop(); return; }
+        auto const& dash = planner.lastDash();
+        if (dash.press >= 0 && (dash.active() || tick - dash.end < 165)) {
+            log::info("OneBot dash: press {}, end {}, result {}, tick {}", dash.press, dash.end,
+                      dash.active() ? "holding" : dash.forcedStop ? "game stop" : "release", tick);
+        }
         if (owner->m_player1 && planner.finish(tick + 1, form(owner->m_player1), won)) {
             auto path = Mod::get()->getSaveDir() / fileName;
             if (file::writeStringSafe(path, planner.best.encode()).isErr()) {

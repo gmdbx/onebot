@@ -7,6 +7,84 @@ using namespace onebot;
 #include "../src/lookahead.hpp"
 #include <set>
 
+static void dashTests() {
+    // All samples use the same event ordering as the live game: observe
+    // physics, report contacts, then emit the current tick's inputs.
+    auto step = [](Planner& p, Cursor& cursor, int t, bool active, int id,
+                   int touchId = -1, bool dash = true) {
+        p.dashFrame(t, active, id, cursor.next);
+        if (touchId >= 0) p.touch(t, touchId, dash, false);
+        assert(cursor.next <= p.trial.size());
+        cursor.advance(p.trial, t, [](bool){});
+    };
+    for (int length : {6, 25, 55, 124, 480, 900}) {
+        Planner search;
+        Cursor cur;
+        search.plan();
+        for (int t = 0; t <= 150 + length; ++t) {
+            bool active = t > 102 && t < 102 + length;
+            step(search,cur,t,active,27,t >= 100 && t <= 120 ? 27 : -1);
+            assert(cur.held == (t >= 102 && t < 102 + length));
+        }
+        assert((search.trial == std::vector<int>{102,102+length}));
+        assert(search.lastDash().forcedStop);
+        assert(search.finish(200+length,Kind::Tap,true));
+        assert(Macro::decode(search.best.encode())->edges == search.trial);
+    }
+
+    // Legacy attempt that died after the old fixed release. The preserved
+    // prefix must play exactly, and the final dash can now reach a stop block.
+    Planner old;
+    old.best = *Macro::decode("ONEBOT1 240 4751 0 0 120 174 4200 4205 4649 4703");
+    old.plan();
+    Cursor prev;
+    for (int t = 0; t < 5000; ++t) {
+        bool early = t > 120 && t <= 174;
+        bool late = t > 4649 && t < 4830;
+        step(old,prev,t,early || late, early ? 12 : 32,t >= 4647 && t < 4652 ? 32 : -1);
+        assert(prev.held == ((t >= 120 && t < 174) || (t >= 4200 && t < 4205) ||
+                             (t >= 4649 && t < 4830)));
+    }
+    assert(old.finish(5000,Kind::Tap,true));
+    assert(old.best.edges.back() == 4830);
+
+    // If a wall kills a continuing dash, keep the same press but learn an
+    // earlier release. A failed trial must not erase the working approach.
+    Planner wall;
+    for (int i = 0; i < 12 && !wall.best.complete; ++i) {
+        wall.plan();
+        Cursor cur;
+        for (int t = 0; t <= 301; ++t) {
+            step(wall,cur,t,cur.held,37,t >= 100 && t <= 117 ? 37 : -1);
+        }
+        bool ok = wall.trial == std::vector<int>{102,266};
+        wall.finish(ok ? 500 : 302,Kind::Tap,ok);
+    }
+    assert(wall.best.complete && wall.attempts <= 4);
+
+    // An early geometric contact didn't start a dash: release and try once more.
+    Planner missed;
+    missed.plan();
+    Cursor m;
+    for (int t = 100; t < 225; ++t)
+        step(missed,m,t,t > 109 && t < 213,6,t < 127 ? 6 : -1);
+    assert((missed.trial == std::vector<int>{102,108,109,213}));
+
+    // Chained dash -> dash -> normal orb. Each requires a separate press.
+    Planner chain;
+    Cursor c;
+    chain.plan();
+    for (int t = 0; t < 360; ++t) {
+        int touch = t >= 100 && t < 114 ? 1 : t >= 200 && t < 213 ? 2 :
+                    t >= 330 && t < 350 ? 3 : -1;
+        bool a = t > 102 && t <= 200;
+        bool b = t > 203 && t <= 330;
+        step(chain,c,t,a || b,a ? 1 : 2,touch,touch != 3);
+    }
+    assert((chain.trial == std::vector<int>{102,200,203,330,333,337}));
+    assert(!c.held);
+}
+
 static void orbTests() {
     // One jump, three orbs, no prior deaths. Long touches must not double-click.
     Planner chain;
@@ -14,8 +92,13 @@ static void orbTests() {
     chain.obstacle(120, true);
     for (int t = 150; t <= 170; ++t) chain.touch(t, 12, false, false);
     for (int t = 195; t <= 212; ++t) chain.touch(t, 18, false, false);
-    for (int t = 280; t <= 302; ++t) chain.touch(t, 54, true, false);
-    assert((chain.trial == std::vector<int>{120,150,152,156,197,201,282,336}));
+    Cursor cur;
+    for (int t = 0; t <= 355; ++t) {
+        chain.dashFrame(t, t > 282 && t < 345, 54, cur.next);
+        if (t >= 280 && t <= 302) chain.touch(t, 54, true, false);
+        cur.advance(chain.trial, t, [](bool){});
+    }
+    assert((chain.trial == std::vector<int>{120,150,152,156,197,201,282,345}));
     assert(chain.finish(390, Kind::Tap, true));
     assert(Macro::decode(chain.best.encode())->edges == chain.trial);
 
@@ -125,6 +208,7 @@ static void stallTests() {
 }
 
 int main() {
+    dashTests();
     sceneTests();
     orbTests();
     stallTests();
