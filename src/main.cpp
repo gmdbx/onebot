@@ -271,7 +271,10 @@ struct SceneIndex {
         float forward=p->m_isGoingLeft?-1.f:1.f, sign=p->m_isUpsideDown?-1.f:1.f;
         int elapsed=tick-previousTick;
         bool continuous=previousTick>=0 && elapsed==1;
-        float vx=continuous?std::abs(x-previousX):1.30f;
+        // The game clock may advance several physics ticks between
+        // callbacks. Do not lose the speed portal's effect on that tick.
+        bool sampled=previousTick>=0 && elapsed>=1 && elapsed<=8;
+        float vx=sampled?std::abs(x-previousX)/elapsed:0.f;
         float vy=continuous?(y-previousY)*sign:float(p->m_yVelocity)*.25f*sign;
         previousTick=tick; previousX=x; previousY=y;
         auto mode=movement(p);
@@ -289,6 +292,7 @@ struct SceneIndex {
             ceilingY=std::numeric_limits<float>::infinity();
         }
         if(vx>.35f && vx<3.f) motion.speed=vx;
+        motion.commandStride=sampled ? elapsed : 1;
         if(!std::isfinite(vy) || std::abs(vy)>6.f) vy=0;
         bool ground=p->m_isOnGround;
         bool landed=ground && !motion.grounded;
@@ -588,7 +592,7 @@ class MacroBrowser final : public geode::Popup {
                 } else {
                     if(bot.owner && bot.fileName==e.file) {
                         bot.stop();
-                        if(self->status) self->status->setString("OneBot 0.7.0  OFF");
+                        if(self->status) self->status->setString("OneBot 0.7.1  OFF");
                     }
                     Mod::get()->setSavedValue("name-"+e.file,std::string{});
                     notice("OneBot: macro deleted");
@@ -690,7 +694,7 @@ class $modify(OneBotPause, PauseLayer) {
         add("Replay", -34.f, menu_selector(OneBotPause::replay), "GJ_button_05.png");
         add("Stop", 34.f, menu_selector(OneBotPause::halt), "GJ_button_06.png");
         add("Macros", 102.f, menu_selector(OneBotPause::macros), "GJ_button_04.png");
-        std::string status = "OneBot 0.7.0  OFF";
+        std::string status = "OneBot 0.7.1  OFF";
         if (bot.owner && bot.owner == PlayLayer::get()) {
             status = bot.mode == Mode::Learn ? "OneBot PREDICT" : "OneBot REPLAY";
             status += fmt::format("  Best {:.2f}s", bot.best.ticks / 240.);

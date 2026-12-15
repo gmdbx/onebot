@@ -17,7 +17,7 @@ struct Motion {
     float speed = 1.3f, vy = 0, gravity = 1;
     bool mini = false, grounded = true, held = false;
     bool calibrated=false;
-    int thrust = 0;
+    int thrust = 0, commandStride = 1;
     float shipUp = .037f, shipDown = .031f;
     float jump = 2.795f, fall = .05989f;
 };
@@ -35,9 +35,9 @@ struct Route {
 // Rebuild the collision bands once, then share them across all branches.
 class Predictor {
     static constexpr int H = Route::maxSteps, width = 32;
-    struct Band { float low,high; bool solid, slope, core; };
+    struct Band { float low,high; bool solid, slope, core, entering; };
     struct State {
-        float y=0, v=0, sign=1;
+        float y=0, v=0, sign=1, launchY=0;
         bool ground=false, held=false;
         int burn=0;
         std::uint32_t used=0;
@@ -82,7 +82,8 @@ class Predictor {
                 if(!w.band(x,half,lo,hi) || !std::isfinite(lo) || !std::isfinite(hi)) continue;
                 bool core = x+half*.27f>w.left && x-half*.27f<w.right;
                 bool slope = w.shape==Barrier::Floor || w.shape==Barrier::Ceiling;
-                columns[t].bands.push_back({lo,hi,w.solid,slope,core});
+                bool entering=t>0 && travel[t-1]+half<w.left;
+                columns[t].bands.push_back({lo,hi,w.solid,slope,core,entering});
             }
         }
         for(unsigned i=0;i<rings.size() && i<32;++i) {
@@ -108,7 +109,17 @@ class Predictor {
         return true;
     }
 
+    // A flat cost above 20 units made every safe-looking jump equally
+    // good, including the last possible take-off. Keep rewarding room
+    // on both sides of the arc, even for an isolated, low spike.
+    static float cubeRisk(float gap) {
+        float tight=std::max(0.f,20.f-gap);
+        float margin=std::max(0.f,64.f-gap);
+        return tight*tight*.002f+margin*margin*.00004f;
+    }
+
     bool step(State& a,int t,bool hold) const {
+        if(m.mode==Form::Cube && a.ground) a.launchY=a.y;
         bool press=hold && !a.held;
         if(hold!=a.held) a.cost+=hold ? .85f : .08f;
         a.held=hold;
@@ -195,10 +206,24 @@ class Predictor {
                 a.y=roof; a.v=0; a.ground=true;
             }
         }
-        float space=20.f;
+        float space=m.mode==Form::Cube?64.f:20.f;
         for(auto b:columns[t+1].bands) {
             float gap=std::max(b.low-a.y,a.y-b.high)-half;
             if(b.solid) {
+                if(m.mode==Form::Cube && !b.slope) {
+                    // Bands already include the full half-width. A cube
+                    // cannot climb through a vertical face on the way up.
+                    if(gap<-.1f) return false;
+                    float lip=a.sign>0 ? b.high+half : b.low-half;
+                    if(b.entering && (lip-a.launchY)*a.sign>.1f &&
+                       (a.y-lip)*a.sign>=0 && (!a.ground || !wasOn)) {
+                        // Favour clearing a raised lip even if input is
+                        // late. Seams between flat tiles need no jump.
+                        float reserve=gap-std::max(0.f,a.v*a.sign)*4.f;
+                        float penalty=std::max(0.f,12.f-reserve);
+                        a.cost+=penalty*penalty*.03f;
+                    }
+                }
                 if(b.core && gap < -half*.72f) return false;
                 if(gap<-.1f && b.core && (a.sign>0 ? a.y<b.low : a.y>b.high)) return false;
                 if(m.mode==Form::Ship || m.mode==Form::UFO) space=std::min(space,std::max(0.f,gap));
@@ -209,10 +234,10 @@ class Predictor {
         }
         if(a.sign*a.y < -310.f) return false;
         float nearCost=20-space;
-        a.cost+=nearCost*nearCost*.002f;
+        a.cost+=(m.mode==Form::Cube ? cubeRisk(space) : nearCost*nearCost*.002f);
         if(m.mode==Form::Ship || m.mode==Form::UFO)
             a.cost+=std::abs(a.y)*.0015f+std::abs(a.v)*.025f;
-        else if(!a.ground) a.cost+=.006f;
+        else if(!a.ground && m.mode!=Form::Cube) a.cost+=.006f;
         return true;
     }
 
@@ -280,7 +305,7 @@ class Predictor {
         bool runway=start.ground && rings.empty();
         for(int t=1;runway && t<=horizon;++t) {
             bool floor=false;
-            danger[t]=-20;
+            danger[t]=-64;
             for(auto b:columns[t].bands) {
                 if(b.solid) {
                     if(b.slope || b.high!=-half) { runway=false; break; }
@@ -306,6 +331,9 @@ class Predictor {
             for(int i=0;i<set.size;++i) {
                 auto const& prior=set.choices[i];
                 for(int jump=0;jump<=(prior.ground?1:0);++jump) {
+                    // If the last callback covered multiple ticks, avoid
+                    // planning a jump between now and the next callback.
+                    if(jump && t>0 && t<m.commandStride) continue;
                     State a=prior;
                     int j=t;
                     bool hit=false;
@@ -317,10 +345,8 @@ class Predictor {
                             int k=j+1-t;
                             float space=arc[k]-danger[j+1];
                             if(space<=0) {hit=true;break;}
-                            float penalty=std::max(0.f,20.f-space);
-                            a.cost+=penalty*penalty*.002f;
+                            a.cost+=cubeRisk(space);
                             if(k==2) a.cost+=.08f;
-                            if(arc[k]>0) a.cost+=.006f;
                             ++j;
                         }
                         a.y=arc[j-t];
@@ -341,7 +367,7 @@ class Predictor {
                     }
                     if(j==horizon) consider(a,j);
                     else if(!hit) landings[j].add(a);
-                    else if(j>result.steps) consider(a,j);
+                    else if(j>=result.steps) consider(a,j);
                 }
             }
         }

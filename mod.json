@@ -6,7 +6,7 @@
   "id": "gmdbx.onebot",
   "name": "OneBot",
   "developer": "gmdbx",
-  "version": "v0.7.0",
+  "version": "v0.7.1",
   "description": "Predict Classic trajectories from live level geometry and record inputs for replay.",
   "links": {
     "source": "https://github.com/gmdbx/onebot"

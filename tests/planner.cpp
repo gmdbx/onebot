@@ -194,6 +194,61 @@ static void lookaheadTests() {
     }
 }
 
+static void takeoffTests() {
+    // Reconstruct height independently from the first press. Check the
+    // front face at first contact, not just the centre of the obstacle.
+    Predictor model;
+    Motion m;
+    for(float speed:{1.0465f,1.29825f,1.614f,1.95f,2.4f})
+    for(int height:{0,30,60}) for(int offset:{145,158,173})
+    for(bool blockedLater:{false,true}) {
+        m.speed=speed;
+        auto& walls=model.wave.walls;
+        walls={solid(-1000,1000,-60,-15)};
+        if(height==0) walls.push_back({offset-3.f,offset+3.f,-5,5});
+        for(int h=0;h<height;h+=30)
+            walls.push_back(solid(offset-15.f,offset+15.f,h-15.f,h+15.f));
+        if(blockedLater) walls.push_back({offset+120.f,offset+150.f,-30,270});
+        auto path=model.predict(m);
+        int start=0;
+        while(start<path.steps && !path.held(start)) ++start;
+        assert(start<path.steps);
+        if(!height) {
+            // Centre a lone spike near the apex, even when a later
+            // obstacle prevents finding a complete route.
+            assert(std::abs(offset/speed-start-46.f)<3.f);
+        }
+        for(int delay:{0,2,4}) {
+            float y=0,v=0;
+            for(int t=0;t<path.steps;++t) {
+                if(t==start+delay) v=2.795f;
+                v-=.05989f;
+                y=std::max(0.f,y+v);
+                float x=(t+1)*speed;
+                if(height && x>offset-30) {
+                    assert(y>=height-.1f);
+                    break;
+                }
+                if(!height && std::abs(x-offset)<=18) assert(y>20);
+            }
+        }
+    }
+
+    // A four-tick callback gap must not put the next press inside it.
+    m={};
+    m.commandStride=4;
+    model.wave.walls={solid(-1000,1000,-60,-15),{59,65,-5,5}};
+    auto next=model.predict(m);
+    assert(next.steps==320 && next.down.any());
+    for(int i=1;i<4;++i) assert(!next.held(i));
+
+    // No false jumps where ordinary ground tiles meet.
+    model.wave.walls.clear();
+    for(int i=-1;i<=30;++i)
+        model.wave.walls.push_back(solid(i*30.f,i*30.f+30.f,-45,-15));
+    assert(model.predict(m).down.none());
+}
+
 static void recordTests() {
     Macro best=*Macro::decode("ONEBOT1 240 400 0 2 105 205 341 378 392");
     auto saved=best.encode();
@@ -291,6 +346,7 @@ int main() {
     catalogTests();
     timingTests();
     lookaheadTests();
+    takeoffTests();
     dashTests();
     trajectoryTests();
     groundTests();
