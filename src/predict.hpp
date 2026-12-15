@@ -18,7 +18,7 @@ struct Motion {
     bool mini = false, grounded = true, held = false;
     int thrust = 0;
     float shipUp = .037f, shipDown = .031f;
-    float jump = 2.78f, fall = .058f;
+    float jump = 2.795f, fall = .05989f;
 };
 
 struct Route {
@@ -203,6 +203,76 @@ class Predictor {
                std::abs(l.y-r.y)<3.f && std::abs(l.v-r.v)<.14f &&
                std::abs(l.burn-r.burn)<6 && l.used==r.used;
     }
+
+    // On ordinary cube terrain a jump has no mid-air choices. Try every
+    // take-off tick, then merge paths only after they land on the same
+    // surface at the same tick. This preserves even single-tick windows.
+    struct Landings {
+        std::array<State,4> choices;
+        int size=0;
+        void add(State const& s) {
+            int worst=0;
+            for(int i=0;i<size;++i) {
+                if(std::abs(s.y-choices[i].y)<.1f) {
+                    if(s.cost<choices[i].cost) choices[i]=s;
+                    return;
+                }
+                if(choices[i].cost>choices[worst].cost) worst=i;
+            }
+            if(size<int(choices.size())) choices[size++]=s;
+            else if(s.cost<choices[worst].cost) choices[worst]=s;
+        }
+    };
+    std::array<Landings,H> landings;
+    Route cubePath(State const& start) {
+        Route result;
+        for(auto& set:landings) set.size=0;
+        landings[0].add(start);
+        float score=std::numeric_limits<float>::infinity();
+        auto consider=[&](State const& s,int length) {
+            float cost=s.cost;
+            if(!s.ground && s.v<0 && s.y< -35.f) cost+=(-35.f-s.y)*.04f;
+            if(length>result.steps || (length==result.steps && cost<score)) {
+                score=cost;
+                result.steps=length;
+                result.down=s.keys;
+            }
+        };
+        // Avoid expanding jumps along flat, unobstructed ground.
+        if(start.ground) {
+            State walk=start;
+            int t=0;
+            while(t<horizon && step(walk,t,false) && walk.ground) {
+                ++t;
+                result.y[t]=walk.y;
+            }
+            if(t==horizon) { result.steps=t; return result; }
+        }
+        for(int t=0;t<horizon;++t) {
+            auto const& set=landings[t];
+            for(int i=0;i<set.size;++i) {
+                auto const& prior=set.choices[i];
+                for(int jump=0;jump<=(prior.ground?1:0);++jump) {
+                    State a=prior;
+                    int j=t;
+                    bool hit=false;
+                    do {
+                        if(!step(a,j,jump && j==t)) {hit=true;break;}
+                        ++j;
+                    } while(j<horizon && !a.ground);
+                    if(j==horizon) consider(a,j);
+                    else if(!hit) landings[j].add(a);
+                    else if(j>result.steps) consider(a,j);
+                }
+            }
+        }
+        State a=start;
+        for(int t=0;t<result.steps;++t) {
+            step(a,t,result.down[t]);
+            result.y[t+1]=a.y;
+        }
+        return result;
+    }
 public:
     WaveForecast wave;
     std::vector<Ring> rings;
@@ -274,9 +344,15 @@ public:
         start.v=m.vy;
         start.held=m.held;
         start.burn=m.thrust;
+        if(m.mode==Form::Cube) {
+            // A ring in view should not coarsen the take-off search. Keep
+            // the no-extra-tap route if it already clears the entire scene.
+            result=cubePath(start);
+            if(rings.empty() || (result.steps==horizon && result.y[horizon]>-60)) return result;
+        }
         current[0]=start;
         int count=1;
-        constexpr int interval=4;
+        int interval=m.mode==Form::Cube ? 2 : 4;
         for(int t=0;t<horizon;t+=interval) {
             int n=0;
             for(int i=0;i<count;++i) {
@@ -313,8 +389,10 @@ public:
                     }
                 }
             }
-            result.down=current[0].keys;
-            result.steps=t+interval;
+            if(t+interval>=result.steps) {
+                result.down=current[0].keys;
+                result.steps=t+interval;
+            }
         }
         // Recreate only the winning curve for live feedback and rendering.
         for(int t=0;t<result.steps;++t) {

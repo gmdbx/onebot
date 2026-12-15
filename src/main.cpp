@@ -1,4 +1,7 @@
 #include "planner.hpp"
+#include "catalog.hpp"
+#include <Geode/ui/Popup.hpp>
+#include <unordered_set>
 #include "predict.hpp"
 #include "trajectory.hpp"
 #include <Geode/Geode.hpp>
@@ -238,11 +241,13 @@ struct SceneIndex {
         if(vx>.35f && vx<3.f) motion.speed=vx;
         if(!std::isfinite(vy) || std::abs(vy)>6.f) vy=0;
         bool ground=p->m_isOnGround;
+        bool landed=ground && !motion.grounded;
         // Adapt thrust and acceleration from consecutive *live* positions.
         // Never consult another run or a saved macro.
         if(continuous && !switched && !p->m_isDashing && !dashing && !ground) {
             float accel=(vy-motion.vy)/gravity;
-            if(mode==Form::Cube && motion.grounded && held && vy>1.3f && vy<3.6f)
+            if(mode==Form::Cube && motion.grounded && held &&
+               std::abs(vy+motion.fall*gravity-motion.jump)<.35f)
                 motion.jump=vy+motion.fall*gravity;
             if(mode==Form::Cube && !motion.grounded && accel<-.03f && accel>-.09f)
                 motion.fall=.85f*motion.fall-.15f*accel;
@@ -290,14 +295,14 @@ struct SceneIndex {
             }
         }
         int age=tick-pathStart;
-        if(!continuous || switched || age<0 || age>=reuse ||
+        if(!continuous || switched || landed || age<0 || age>=reuse ||
            std::abs(dx-forward*motion.speed)>.045f || std::abs(x-(baseX+age*dx))>1.3f ||
-           std::abs(y-(baseY+up*route.y[age]))>1.5f) {
+           std::abs(y-(baseY+up*route.y[age]))>(mode==Form::Cube?.65f:1.5f)) {
             dx=forward*motion.speed; up=sign;
             baseX=x; baseY=y; pathStart=tick; age=0;
             collect(layer,x,y,forward);
             route=brain.predict(motion);
-            reuse=std::clamp(route.steps/4,1,8);
+            reuse=std::clamp(route.steps/4,1,mode==Form::Cube && ground ? 4 : 8);
             dirty=true;
         }
         return route.steps ? route.held(age) : (mode==Form::Wave && held);
@@ -356,6 +361,7 @@ struct Session {
             notice("OneBot: no macro yet. Try Learn first",true);
             return false;
         }
+        if(best.ticks) Mod::get()->setSavedValue("name-"+fileName,std::string(p->m_level->m_levelName.c_str()));
         if(request==Mode::Learn) scene.build(p);
         mode=request;
         owner=p;
@@ -395,7 +401,10 @@ struct Session {
             auto path=Mod::get()->getSaveDir()/fileName;
             if(file::writeStringSafe(path,best.encode()).isErr())
                 notice("OneBot: failed to save macro",true);
-            else notice(won?"OneBot: complete macro saved":"OneBot: best run saved");
+            else {
+                Mod::get()->setSavedValue("name-"+fileName,std::string(layer->m_level->m_levelName.c_str()));
+                notice(won?"OneBot: complete macro saved":"OneBot: best run saved");
+            }
         } else notice("OneBot: previous macro kept");
         // One prediction run per request. Never retry a failed path on a loop.
         if(!won) Loader::get()->queueInMainThread([layer] {
@@ -404,6 +413,164 @@ struct Session {
     }
 };
 Session bot;
+
+class MacroBrowser final : public geode::Popup {
+    static constexpr int pageSize=4;
+    struct Line {
+        CCLabelBMFont* title;
+        CCLabelBMFont* detail;
+        geode::Button* erase;
+    };
+    std::array<Line,pageSize> lines{};
+    CCLabelBMFont *counter=nullptr,*empty=nullptr;
+    geode::Button *prev=nullptr,*next=nullptr;
+    Ref<CCLabelBMFont> status;
+    std::filesystem::path folder;
+    std::vector<catalog::Entry> records;
+    std::string current;
+    int page=0;
+    bool failed=false;
+
+    CCLabelBMFont* label(float x,float y, bool center=false) {
+        auto node=CCLabelBMFont::create(" ","bigFont.fnt");
+        node->setAnchorPoint({center?.5f:0.f,.5f});
+        node->setPosition({x,y});
+        m_mainLayer->addChild(node,2);
+        return node;
+    }
+    static void setText(CCLabelBMFont* node,std::string const& text,float scale,float width) {
+        node->setString(text.c_str());
+        node->setScale(std::min(scale,width/std::max(1.f,node->getContentSize().width)));
+    }
+    template<class Callback>
+    geode::Button* action(char const* text,float x,float y,bool danger,Callback callback) {
+        auto sprite=ButtonSprite::create(text,90,0,.72f,true,"bigFont.fnt",
+            danger?"GJ_button_06.png":"GJ_button_01.png",34.f);
+        auto button=geode::Button::createWithNode(sprite,std::move(callback));
+        button->setScale(.61f);
+        button->setPosition({x,y});
+        m_mainLayer->addChild(button,3);
+        return button;
+    }
+    static std::string clean(std::string name) {
+        for(auto& c:name) if(c=='<' || c=='>' || static_cast<unsigned char>(c)<32) c=' ';
+        return name;
+    }
+    static std::string titleOf(catalog::Entry const& e) {
+        auto name=Mod::get()->getSavedValue<std::string>("name-"+e.file);
+        if(name.empty() && e.level>0) {
+            auto level=GameLevelManager::sharedState()->getSavedLevel(e.level);
+            if(level && filename(level)==e.file) name=level->m_levelName.c_str();
+        }
+        if(name.empty()) name=e.level>0 ? fmt::format("Level {}",e.level) : "Local level";
+        return clean(name);
+    }
+    void loadRecords() {
+        std::error_code ec;
+        records=catalog::list(folder,current,ec);
+        failed=bool(ec);
+        // Old local macros only stored a hash. Match in-memory level data once.
+        std::unordered_set<std::string> unknown;
+        for(auto const& e:records) if(e.level==0 &&
+            Mod::get()->getSavedValue<std::string>("name-"+e.file).empty()) unknown.insert(e.file);
+        if(!unknown.empty()) {
+            auto locals=LocalLevelManager::sharedState()->m_localLevels;
+            if(locals) for(unsigned i=0;i<locals->count() && !unknown.empty();++i) {
+                auto level=static_cast<GJGameLevel*>(locals->objectAtIndex(i));
+                if(!level || level->m_levelID.value()!=0) continue;
+                auto key=filename(level);
+                if(unknown.erase(key))
+                    Mod::get()->setSavedValue("name-"+key,std::string(level->m_levelName.c_str()));
+            }
+        }
+        refresh();
+    }
+    void refresh() {
+        int count=int(records.size());
+        int pages=std::max(1,(count+pageSize-1)/pageSize);
+        page=std::clamp(page,0,pages-1);
+        prev->setVisible(page>0);
+        next->setVisible(page+1<pages);
+        setText(counter,fmt::format("{} / {}    ({} total)",page+1,pages,count),.36f,185);
+        empty->setVisible(count==0);
+        setText(empty,failed?"Cannot read save folder":"No saved macros",.54f,290);
+        for(int i=0;i<pageSize;++i) {
+            auto& line=lines[i];
+            int pos=page*pageSize+i;
+            bool show=pos<count;
+            line.title->setVisible(show);
+            line.detail->setVisible(show);
+            line.erase->setVisible(show);
+            if(!show) continue;
+            auto const& e=records[pos];
+            auto macro=catalog::read(folder,e);
+            bool here=e.file==current;
+            setText(line.title,(here?"Current - ":"")+titleOf(e),.49f,245);
+            line.title->setColor(here?ccColor3B{170,255,124}:ccColor3B{255,255,255});
+            auto details=macro ? fmt::format("{}   {:.2f}s   {} clicks   {}",
+                macro->complete?"Full":"Partial",macro->ticks/240.,(macro->edges.size()+1)/2,e.tag)
+                : "Unreadable   "+e.tag;
+            setText(line.detail,details,.32f,245);
+        }
+    }
+    void confirm(int row) {
+        int pos=page*pageSize+row;
+        if(pos>=int(records.size())) return;
+        auto e=records[pos];
+        bool activeRun=bot.owner && bot.fileName==e.file;
+        geode::createQuickPopup("Delete macro?",
+            fmt::format("<cy>{}</c>\n{}\n{}This cannot be undone.",titleOf(e),e.tag,
+                        activeRun?"This will also stop OneBot.\n":""),
+            "Cancel","Delete",[self=Ref(this),e](auto,bool yes) {
+                if(!yes || !self->getParent()) return;
+                if(!catalog::erase(self->folder,e)) {
+                    notice("OneBot: file changed or unavailable",true);
+                } else {
+                    if(bot.owner && bot.fileName==e.file) {
+                        bot.stop();
+                        if(self->status) self->status->setString("OneBot 0.6.0  OFF");
+                    }
+                    Mod::get()->setSavedValue("name-"+e.file,std::string{});
+                    notice("OneBot: macro deleted");
+                }
+                self->loadRecords();
+            },true,true);
+    }
+    bool setup(CCLabelBMFont* footer) {
+        if(!Popup::init(365.f,250.f)) return false;
+        this->setTitle("OneBot Macros");
+        status=footer;
+        folder=std::filesystem::path(Mod::get()->getSaveDir().native());
+        if(auto p=PlayLayer::get();p && p->m_level) {
+            current=filename(p->m_level);
+            if(catalog::inspect(folder,current))
+                Mod::get()->setSavedValue("name-"+current,std::string(p->m_level->m_levelName.c_str()));
+        }
+        for(int i=0;i<pageSize;++i) {
+            float y=194.f-42.f*i;
+            auto bg=CCLayerColor::create({0,0,0,60},333,39);
+            bg->setPosition({16,y-19});
+            m_mainLayer->addChild(bg,1);
+            lines[i]={label(26,y+7),label(26,y-8),
+                action("Delete",309,y,true,[this,i](auto){confirm(i);})};
+            lines[i].detail->setColor({255,211,114});
+        }
+        prev=action("Prev",55,23,false,[this](auto){--page;refresh();});
+        next=action("Next",310,23,false,[this](auto){++page;refresh();});
+        counter=label(182.5f,23,true);
+        empty=label(182.5f,130,true);
+        loadRecords();
+        return true;
+    }
+public:
+    static void open(CCLabelBMFont* footer) {
+        auto popup=new MacroBrowser();
+        if(!popup->setup(footer)) {delete popup;return;}
+        popup->autorelease();
+        popup->show();
+    }
+};
+
 }
 
 class $modify(OneBotPlay, PlayLayer) {
@@ -459,19 +626,24 @@ class $modify(OneBotPause, PauseLayer) {
             btn->setPosition({x, 0.f});
             menu->addChild(btn);
         };
-        add("Learn", -68.f, menu_selector(OneBotPause::learn), "GJ_button_01.png");
-        add("Replay", 0.f, menu_selector(OneBotPause::replay), "GJ_button_05.png");
-        add("Stop", 68.f, menu_selector(OneBotPause::halt), "GJ_button_06.png");
-        std::string status = "OneBot 0.5.0  OFF";
+        add("Learn", -102.f, menu_selector(OneBotPause::learn), "GJ_button_01.png");
+        add("Replay", -34.f, menu_selector(OneBotPause::replay), "GJ_button_05.png");
+        add("Stop", 34.f, menu_selector(OneBotPause::halt), "GJ_button_06.png");
+        add("Macros", 102.f, menu_selector(OneBotPause::macros), "GJ_button_04.png");
+        std::string status = "OneBot 0.6.0  OFF";
         if (bot.owner && bot.owner == PlayLayer::get()) {
             status = bot.mode == Mode::Learn ? "OneBot PREDICT" : "OneBot REPLAY";
             status += fmt::format("  Best {:.2f}s", bot.best.ticks / 240.);
         }
         auto label = CCLabelBMFont::create(status.c_str(), "goldFont.fnt");
+        label->setID("status"_spr);
         label->setScale(.34f);
         label->setPosition({0.f, -14.f});
         menu->addChild(label);
         addChild(menu, 100);
+    }
+    void macros(CCObject*) {
+        MacroBrowser::open(static_cast<CCLabelBMFont*>(getChildByIDRecursive("status"_spr)));
     }
     void learn(CCObject* sender) {
         if (bot.start(PlayLayer::get(), Mode::Learn)) onRestart(sender);

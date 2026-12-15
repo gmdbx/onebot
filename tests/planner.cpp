@@ -1,5 +1,7 @@
 #include "../src/planner.hpp"
 #include "../src/predict.hpp"
+#include "../src/catalog.hpp"
+#include <chrono>
 #include <cassert>
 #include <iostream>
 using namespace onebot;
@@ -136,7 +138,73 @@ static void dashTests() {
     auto above=brain.dash(motion,1.3f);
     assert(above.steps==64 && above.held(63));
 }
+static void catalogTests() {
+    namespace fs=std::filesystem;
+    namespace cat=onebot::catalog;
+    auto dir=fs::temp_directory_path()/("onebot-test-"+std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    assert(fs::create_directory(dir));
+    auto current=std::string("level-0-0123456789abcdef.onebot");
+    auto other=std::string("level-123-0123456789abcdef.onebot");
+    auto link=std::string("level-9-1123456789abcdef.onebot");
+    auto bad=std::string("level-17-0123456789abcdef.onebot");
+    std::string backup=current+".bak";
+    std::string raw="ONEBOT1 240 120 0 0\n10\n24\n";
+    for(auto const& name:{current,other,backup}) std::ofstream(dir/name)<<raw;
+    std::ofstream(dir/bad)<<"broken file";
+    std::error_code ec;
+    fs::create_symlink(dir/other,dir/link,ec);
+    auto entries=cat::list(dir,current,ec);
+    assert(!ec && entries.size()==3 && entries[0].file==current);
+    assert(!cat::identify("../"+current) && !cat::identify(backup));
+    assert(!cat::inspect(dir,link));
+    auto macro=cat::read(dir,entries.front());
+    assert(macro && macro->ticks==120 && macro->edges.size()==2);
+    assert(!cat::read(dir,*cat::inspect(dir,bad)));
+    std::ofstream(dir/current,std::ios::app)<<"38\n";
+    assert(!cat::erase(dir,entries.front()));
+    entries=cat::list(dir,current,ec);
+    assert(cat::erase(dir,entries.front()) && !cat::erase(dir,entries.front()));
+    assert(!fs::exists(dir/current) && fs::exists(dir/other) && fs::exists(dir/backup));
+    assert(cat::list(dir,current,ec).size()==2);
+    fs::remove_all(dir);
+}
+
+static void timingTests() {
+    // All four tick phases, plus different distances. Simulate a slightly
+    // different launch velocity and gravity from the planner's defaults.
+    for(int count:{1,2,3}) for(int gap=80;gap<=155;++gap) {
+        Predictor model;
+        Motion m;
+        m.jump=2.78f; m.fall=.058f;
+        Route route;
+        float x=0,y=0,v=0;
+        int age=8;
+        while(x<gap+(count-1)*30+19) {
+            if(age>=8 || age>=route.steps) {
+                auto& w=model.wave.walls;
+                w={solid(-500,500,-60-y,-15-y)};
+                for(int j=0;j<count;++j) w.push_back({gap+j*30-3-x,gap+j*30+3-x,-5-y,5-y});
+                m.grounded=y==0;
+                m.vy=v;
+                route=model.predict(m);
+                age=0;
+            }
+            m.held=route.held(age++);
+            if(y==0 && m.held) v=2.795f;
+            v-=.05989f;
+            x+=1.3f;
+            y+=v;
+            if(y<0) y=v=0;
+            for(int j=0;j<count;++j)
+                assert(std::abs(x-gap-j*30)>18 || y>20);
+        }
+    }
+}
+
 int main() {
+    catalogTests();
+    timingTests();
     dashTests();
     trajectoryTests();
     groundTests();
