@@ -299,8 +299,10 @@ struct SceneIndex {
             if(mode==Form::Cube && motion.grounded && held &&
                std::abs(vy+motion.fall*gravity-motion.jump)<.35f)
                 motion.jump=vy+motion.fall*gravity;
-            if(mode==Form::Cube && !motion.grounded && accel<-.03f && accel>-.09f)
+            if(mode==Form::Cube && !motion.grounded && accel<-.03f && accel>-.09f) {
                 motion.fall=.85f*motion.fall-.15f*accel;
+                motion.calibrated=true;
+            }
             if(mode==Form::Ship) {
                 float a=held?accel:-accel;
                 if(a>.008f && a<.09f) {
@@ -314,6 +316,7 @@ struct SceneIndex {
             motion.thrust=motion.grounded?52:std::max(0,motion.thrust-1);
         else motion.thrust=0;
         bool gravityChanged=std::abs(motion.gravity-gravity)>.005f;
+        if(gravityChanged) motion.calibrated=false;
         motion.mode=mode; motion.mini=mini; motion.held=held;
         motion.vy=ground?0:vy; motion.grounded=ground; motion.gravity=gravity;
         if(p->m_isDashing) {

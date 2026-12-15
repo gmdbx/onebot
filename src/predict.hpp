@@ -16,6 +16,7 @@ struct Motion {
     Form mode = Form::Cube;
     float speed = 1.3f, vy = 0, gravity = 1;
     bool mini = false, grounded = true, held = false;
+    bool calibrated=false;
     int thrust = 0;
     float shipUp = .037f, shipDown = .031f;
     float jump = 2.795f, fall = .05989f;
@@ -245,7 +246,7 @@ class Predictor {
         }
     };
     std::array<Landings,H> landings;
-    Route cubePath(State const& start) {
+    Route cubePath(State const& start,int buffer) {
         Route result;
         result.x=travel;
         for(auto& set:landings) set.size=0;
@@ -289,6 +290,7 @@ class Predictor {
             }
             runway=runway && floor;
         }
+        if(buffer && !runway) return {};
         if(runway) {
             float v=m.jump;
             for(int j=1;j<=horizon;++j) {
@@ -330,6 +332,12 @@ class Predictor {
                             if(!step(a,j,jump && j==t)) {hit=true;break;}
                             ++j;
                         } while(j<horizon && !a.ground);
+                    }
+                    if(!hit && runway && jump) {
+                        for(int rest=0;rest<buffer && j<horizon;++rest) {
+                            if(!step(a,j,false)) { hit=true; break; }
+                            ++j;
+                        }
                     }
                     if(j==horizon) consider(a,j);
                     else if(!hit) landings[j].add(a);
@@ -443,7 +451,18 @@ public:
         if(m.mode==Form::Cube) {
             // A ring in view should not coarsen the take-off search. Keep
             // the no-extra-tap route if it already clears the entire scene.
-            result=cubePath(start);
+            result=cubePath(start,0);
+            // Before the first live gravity measurement, allow a jump
+            // to take two extra ticks to land. Keep the unbuffered route
+            // if tighter timing is essential to clear the whole section.
+            if(!m.calibrated && start.ground && rings.empty() && result.steps==H &&
+               result.down.count()>1) {
+                for(int r:{2,1}) {
+                    auto safe=cubePath(start,r);
+                    if(safe.steps==H) return safe;
+                    if(!safe.steps) break;
+                }
+            }
             if(rings.empty() || (result.steps==horizon && result.y[horizon]>-60)) return result;
         }
         current[0]=start;

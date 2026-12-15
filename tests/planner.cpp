@@ -153,12 +153,23 @@ static void lookaheadTests() {
     model.portals.clear();
     assert(model.predict(m).x[320]==320.f);
 
+    // Before observing a fall, keep two recovery ticks between jumps
+    // on a runway when there is room. Check the actual landing heights.
+    m={};
+    walls={solid(-1000,1000,-60,-15)};
+    for(int j=0;j<4;++j) walls.push_back({107.f+j*104,113.f+j*104,-5,5});
+    auto buffered=model.predict(m);
+    assert(buffered.steps==320 && buffered.down.count()==4);
+    for(int t=2;t<buffered.steps;++t) if(buffered.held(t))
+        assert(buffered.y[t]==0 && buffered.y[t-1]==0 && buffered.y[t-2]==0);
+
     // Replan every eight ticks over four successive jumps. A late
     // take-off for the first spike leaves no room for the last one.
     m={};
     for(int gap=102;gap<=114;gap+=2) for(int offset=85;offset<=130;++offset) {
         x=y=v=0;
         m.held=false;
+        m.calibrated=false;
         int age=8;
         while(x<offset+3*gap+20) {
             if(age>=8 || age>=path.steps) {
@@ -166,6 +177,7 @@ static void lookaheadTests() {
                 for(int j=0;j<4;++j)
                     walls.push_back({offset+gap*j-x-3,offset+gap*j-x+3,-5-y,5-y});
                 m.grounded=y==0;
+                if(!m.grounded) m.calibrated=true;
                 m.vy=v;
                 path=model.predict(m);
                 age=0;
@@ -258,6 +270,7 @@ static void timingTests() {
                 w={solid(-500,500,-60-y,-15-y)};
                 for(int j=0;j<count;++j) w.push_back({gap+j*30-3-x,gap+j*30+3-x,-5-y,5-y});
                 m.grounded=y==0;
+                if(!m.grounded) m.calibrated=true;
                 m.vy=v;
                 route=model.predict(m);
                 age=0;
