@@ -1,5 +1,6 @@
 #include "planner.hpp"
 #include "lookahead.hpp"
+#include "trajectory.hpp"
 #include <Geode/Geode.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
@@ -60,6 +61,14 @@ struct SceneIndex {
     int previousTick = -1;
     float previousX = 0.f;
     float speed = 1.30f;
+    WaveForecast forecast;
+    FlightPlan path;
+    int predicted = 0, pathStart = -100, reuse = 0;
+    float expectedX = 0, expectedY = 0, lastDx = 0, lastDy = 0;
+    void reset() {
+        previousTick = -1;
+        predicted = reuse = 0;
+    }
     void build(PlayLayer* layer) {
         entries.clear();
         auto objects = layer->m_objects;
@@ -69,11 +78,71 @@ struct SceneIndex {
             if (!o) continue;
             auto type = o->m_objectType;
             if (type != GameObjectType::Solid && type != GameObjectType::Hazard &&
-                type != GameObjectType::AnimatedHazard && !isOrb(type)) continue;
+                type != GameObjectType::AnimatedHazard && type != GameObjectType::Slope &&
+                !isOrb(type)) continue;
             float x = o->getPositionX();
             if (std::isfinite(x)) entries.push_back({x, i, o->m_uniqueID});
         }
         std::sort(entries.begin(), entries.end(), [](auto a, auto b) { return a.x < b.x; });
+    }
+
+    void fly(PlayLayer* layer, Planner& planner, int tick, std::size_t sent) {
+        auto p = layer->m_player1;
+        const float x = p->getPositionX(), y = p->getPositionY();
+        const bool mini = p->m_vehicleSize < .85f;
+        const float forward = p->m_isGoingLeft ? -1.f : 1.f;
+        const float up = p->m_isUpsideDown ? -1.f : 1.f;
+        const float dx = forward*speed, dy = up*speed*(mini ? 2.f : 1.f);
+        int age = tick-pathStart;
+        if (age < 0 || age >= reuse || std::abs(lastDx-dx) > .05f ||
+            std::abs(lastDy-dy) > .08f || std::abs(x-expectedX) > 1.f ||
+            std::abs(y-expectedY) > 1.f) {
+            forecast.walls.clear();
+            float reach = speed*WaveForecast::horizon+100.f;
+            auto it = std::lower_bound(entries.begin(),entries.end(),x-reach,
+                [](Entry const& e, float v){return e.x<v;});
+            auto objects = layer->m_objects;
+            for (; it!=entries.end() && it->x<=x+reach; ++it) {
+                if (it->index >= objects->count()) continue;
+                auto o = static_cast<GameObject*>(objects->objectAtIndex(it->index));
+                if (!active(o) || o->m_uniqueID!=it->id || o->m_isPassable ||
+                    isOrb(o->m_objectType)) continue;
+                auto const& box = o->getObjectRect();
+                float l = box.getMinX(), r = box.getMaxX();
+                float b = box.getMinY(), h = box.getMaxY();
+                bool slope = o->m_objectType == GameObjectType::Slope;
+                float radius = slope ? 0.f : o->getObjectRadius();
+                if (radius > 0) {
+                    l = o->getPositionX()-radius;
+                    r = o->getPositionX()+radius;
+                    b = o->getPositionY()-radius;
+                    h = o->getPositionY()+radius;
+                }
+                if (forward < 0) std::swap(l,r);
+                if (up < 0) std::swap(b,h);
+                Barrier wall{forward*(l-x),forward*(r-x),up*(b-y),up*(h-y)};
+                if (wall.right < -9 || wall.left > speed*WaveForecast::horizon+9 ||
+                    wall.high < -std::abs(dy)*WaveForecast::horizon-24 ||
+                    wall.low > std::abs(dy)*WaveForecast::horizon+24) continue;
+                if (slope) {
+                    wall.shape = o->slopeFloorTop() == (up > 0) ? Barrier::Floor : Barrier::Ceiling;
+                    wall.startY = up*(float(o->slopeYPos(l))-y);
+                    wall.endY = up*(float(o->slopeYPos(r))-y);
+                } else if (radius > 0) wall.shape = Barrier::Disc;
+                forecast.walls.push_back(wall);
+            }
+            path = forecast.predict(speed,mini,sent%2,planner.forecastMargin());
+            ++predicted;
+            pathStart = tick;
+            age = 0;
+            reuse = std::clamp(path.steps/3,1,8);
+            lastDx = dx;
+            lastDy = dy;
+        }
+        bool down = age < path.steps ? path.held(age) : bool(sent%2);
+        if (age < path.steps) planner.fly(tick,sent,down);
+        expectedX = x+dx;
+        expectedY = y+(down ? dy : -dy);
     }
 
     void scan(PlayLayer* layer, Planner& planner, int tick, std::size_t sent) {
@@ -129,7 +198,7 @@ struct SceneIndex {
                     std::abs(o->getPositionY() - y) <= 21.f) contact(o);
                 continue;
             }
-            if (!ground || o->m_isPassable) continue;
+            if (!ground || o->m_isPassable || o->m_objectType == GameObjectType::Slope) continue;
             auto const& box = o->getObjectRect();
             float left = box.getMinX() - x, right = box.getMaxX() - x;
             float low = box.getMinY() - y, high = box.getMaxY() - y;
@@ -138,6 +207,9 @@ struct SceneIndex {
             view.obstacle(left, right, low, high, o->m_objectType == GameObjectType::Solid);
         }
         if (ground && !touching && view.jump()) planner.obstacle(tick, p->m_isRobot);
+        if (!touching && p->m_isDart && planner.canForecast(tick,sent))
+            fly(layer,planner,tick,sent);
+        else reuse = 0;
     }
 };
 
@@ -181,8 +253,8 @@ struct Session {
         skipped = late = 0;
         emitted.clear();
         cursor = {};
-        scene.previousTick = -1;
-        if (mode == Mode::Learn) planner.plan();
+        scene.reset();
+        if (mode == Mode::Learn) planner.plan(true);
         else planner.trial = planner.best.edges;
         running = true;
     }
@@ -257,10 +329,10 @@ struct Session {
         auto const& dash = planner.lastDash();
         if (auto player = owner->m_player1) {
             log::info("OneBot try {}: tick {} xy {:.1f},{:.1f} object {} ground {} "
-                      "tail {} {} {} {} dash {} {} gaps {} late {}",
+                      "tail {} {} {} {} dash {} {} gaps {} late {} forecasts {}",
                       planner.attempts, tick, player->getPositionX(), player->getPositionY(),
                       objectId, planner.lastGround(), at(4), at(3), at(2), at(1),
-                      dash.press, dash.end, skipped, late);
+                      dash.press, dash.end, skipped, late, scene.predicted);
         }
         if (owner->m_player1 && planner.finish(tick + 1, form(owner->m_player1), won)) {
             auto path = Mod::get()->getSaveDir() / fileName;
@@ -340,7 +412,7 @@ class $modify(OneBotPause, PauseLayer) {
         add("Learn", -68.f, menu_selector(OneBotPause::learn), "GJ_button_01.png");
         add("Replay", 0.f, menu_selector(OneBotPause::replay), "GJ_button_05.png");
         add("Stop", 68.f, menu_selector(OneBotPause::halt), "GJ_button_06.png");
-        std::string status = "OneBot 0.3.2  OFF";
+        std::string status = "OneBot 0.4.0  OFF";
         if (bot.owner && bot.owner == PlayLayer::get()) {
             status = bot.stalled ? "OneBot PAUSED" :
                      (bot.mode == Mode::Learn ? "OneBot LEARN" : "OneBot REPLAY");

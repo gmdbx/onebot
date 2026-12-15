@@ -101,6 +101,8 @@ class Planner {
     int nextDelay = 2;
     bool observed = false;
     int waveStart = -1, bestWaveStart = -1;
+    int predictFrom = limit;
+    float buffer = 0.f;
     struct WaveRoute {
         std::size_t keep;
         std::uint64_t prefixHash;
@@ -458,7 +460,26 @@ public:
     std::vector<int> trial;
     explicit Planner(unsigned seed = 42) : rng(seed) {}
 
-    void plan() {
+    bool canForecast(int tick, std::size_t sent) const {
+        if (waveStart < 0 || dash.active() || sent > trial.size() ||
+            (!contacts.empty() && tick <= contacts.back().last+2)) return false;
+        // Avoid overriding an orb, a delayed input, or an unfinished trial.
+        if (sent < trial.size() && trial[sent] < tick) return false;
+        return tick >= predictFrom ||
+               (tick >= best.ticks && sent == trial.size() && tick >= autoFrom);
+    }
+    float forecastMargin() const { return buffer; }
+    void fly(int tick, std::size_t sent, bool hold) {
+        if (!canForecast(tick,sent)) return;
+        trial.resize(sent);
+        if (bool(sent%2) != hold) trial.push_back(tick);
+        autoFrom = tick+1;
+        probe.reset();
+    }
+
+    void plan(bool forecast = false) {
+        predictFrom = limit;
+        buffer = 0.f;
         floor = {};
         waveStart = -1;
         probe.reset();
@@ -486,6 +507,20 @@ public:
                 }
             }
             return;
+        }
+        // Keep ordinary timing probes interleaved with forecasts. After
+        // the first pass we know the actual portal and last orb positions.
+        if (forecast && bestWaveStart >= 0 && best.kind == Kind::Flight &&
+            stale % 3 == 1 && stale < 73) {
+            constexpr int leads[] = {32, 54, 16, 72, 24, 44};
+            constexpr float buffers[] = {0.f, -1.5f, 1.5f, -2.5f};
+            int variant = stale/3;
+            predictFrom = std::max({bestWaveStart, protectedTick(), best.ticks-leads[variant%6]});
+            if (!guide.empty()) predictFrom = std::max(predictFrom,guide.back().last+3);
+            buffer = buffers[(variant/6+variant%6)%4];
+            trial = best.edges;
+            autoFrom = best.ticks;
+            if (predictFrom < best.ticks) return;
         }
         if ((stale < 10 || stale % 5 != 0) && steerWave()) return;
         // Interleave entry and jump changes so a solved dash cannot monopolize search.

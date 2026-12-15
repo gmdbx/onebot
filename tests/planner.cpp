@@ -1,4 +1,5 @@
 #include "../src/planner.hpp"
+#include "../src/trajectory.hpp"
 #include <cassert>
 #include <iostream>
 
@@ -315,7 +316,75 @@ static void recoveryTests() {
     }
 }
 
+static void trajectoryTests() {
+    WaveForecast forecast;
+    assert(!forecast.predict(2.4f,false,false).steps);
+    float lo,hi;
+    Barrier hill{0,30,0,30,Barrier::Floor,0,30};
+    assert(hill.band(12,5,lo,hi) && lo==0 && std::abs(hi-17)<.001f);
+    Barrier roof{0,30,0,30,Barrier::Ceiling,30,0};
+    assert(roof.band(12,5,lo,hi) && std::abs(lo-13)<.001f && hi==30);
+    Barrier saw{0,20,0,20,Barrier::Disc};
+    assert(saw.band(4,0,lo,hi) && lo==2 && hi==18);
+    forecast.walls = {{20,26,-100,100}};
+    auto blocked = forecast.predict(1,false,true);
+    assert(blocked.steps==14 && !blocked.held(14));
+    assert(!forecast.predict(0,false,false).steps);
+
+    // Every gate needs an early decision. Each path must pass the entire
+    // corridor on its first attempt, with re-planning from real positions.
+    for (bool mini : {false,true}) for (bool initial : {false,true})
+    for (float speed : {1.05f,1.3f,1.95f,2.4f}) {
+        bool held = initial;
+        float x=0, y=0, half=mini ? 3.f : 5.f;
+        int turns=0;
+        for (int tick=0; tick<240; tick+=8) {
+            forecast.walls.clear();
+            for (int k=1; k<=11; ++k) {
+                float gate = k*24*speed-x;
+                float center = (k%2 ? 10.f : -10.f)*speed*(mini ? 2 : 1)-y;
+                forecast.walls.push_back({gate-1,gate+1,-2000,center-14});
+                forecast.walls.push_back({gate-1,gate+1,center+14,2000});
+            }
+            auto plan=forecast.predict(speed,mini,held);
+            assert(plan.steps==64);
+            for (int j=0; j<8; ++j) {
+                turns += held!=plan.held(j);
+                held = plan.held(j);
+                x += speed;
+                y += speed*(mini ? 2 : 1)*(held ? 1 : -1);
+                for (int k=1; k<=11; ++k) {
+                    if (std::abs(k*24*speed-x) <= half+1) {
+                        float center=(k%2 ? 10.f : -10.f)*speed*(mini ? 2 : 1);
+                        assert(std::abs(y-center)+half < 14.001f);
+                    }
+                }
+            }
+        }
+        assert(turns>=9 && turns<60);
+    }
+
+    Planner p;
+    p.best = *Macro::decode("ONEBOT1 240 400 0 2 105 205 341 378 392");
+    auto saved = p.best.encode();
+    p.plan(true);
+    p.observeGround(330,false,false,true);
+    assert(!p.canForecast(367,3));
+    p.finish(400,Kind::Flight,false);
+    p.plan(true);
+    p.observeGround(330,false,false,true);
+    assert(!p.canForecast(367,3) && p.canForecast(368,3));
+    p.fly(368,3,false);
+    p.fly(369,4,false);
+    p.fly(370,4,true);
+    assert((p.trial == std::vector<int>{105,205,341,368,370}));
+    p.observeGround(371,false,false,false);
+    assert(!p.canForecast(371,5));
+    assert(!p.finish(380,Kind::Flight,false) && p.best.encode()==saved);
+}
+
 int main() {
+    trajectoryTests();
     recoveryTests();
     precisionTests();
     dashTests();
