@@ -1,10 +1,22 @@
 {
   "geode": "6.1.0",
-  "gd": { "win": "2.2091" },
+  "gd": {
+    "win": "2.2091"
+  },
   "id": "gmdbx.onebot",
   "name": "OneBot",
   "developer": "gmdbx",
-  "version": "v0.4.0",
-  "description": "Learn a single-button macro by trial and error, then replay it from the start.",
-  "links": { "source": "https://github.com/gmdbx/onebot" }
+  "version": "v0.5.0",
+  "description": "Predict Classic trajectories from live level geometry and record inputs for replay.",
+  "links": {
+    "source": "https://github.com/gmdbx/onebot"
+  },
+  "settings": {
+    "show-path": {
+      "name": "Show predicted path",
+      "description": "Draw the selected trajectory in green during Learn.",
+      "type": "bool",
+      "default": true
+    }
+  }
 }

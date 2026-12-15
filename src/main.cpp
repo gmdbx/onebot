@@ -1,5 +1,5 @@
 #include "planner.hpp"
-#include "lookahead.hpp"
+#include "predict.hpp"
 #include "trajectory.hpp"
 #include <Geode/Geode.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -38,337 +38,387 @@ Kind form(PlayerObject* p) {
     return Kind::Tap;
 }
 
-bool isOrb(GameObjectType type) {
-    using T = GameObjectType;
-    switch (type) {
-        case T::YellowJumpRing: case T::PinkJumpRing: case T::RedJumpRing:
-        case T::GreenRing: case T::GravityRing: case T::DropRing:
-        case T::DashRing: case T::GravityDashRing: case T::SpiderOrb:
-        case T::CustomRing: case T::TeleportOrb: return true;
-        default: return false;
-    }
+Form movement(PlayerObject* p) {
+    if(p->m_isSwing || p->m_isSideways) return Form::None;
+    if(p->m_isDart) return Form::Wave;
+    if(p->m_isShip) return Form::Ship;
+    if(p->m_isBird) return Form::UFO;
+    if(p->m_isRobot) return Form::Robot;
+    if(p->m_isBall) return Form::Ball;
+    if(p->m_isSpider) return Form::Spider;
+    return Form::Cube;
 }
 
+std::optional<Effect> effect(GameObjectType type) {
+    using T=GameObjectType;
+    switch(type) {
+        case T::YellowJumpRing: case T::YellowJumpPad: return Effect::Yellow;
+        case T::PinkJumpRing: case T::PinkJumpPad: return Effect::Pink;
+        case T::RedJumpRing: case T::RedJumpPad: return Effect::Red;
+        case T::GravityRing: case T::GravityPad: return Effect::Blue;
+        case T::GreenRing: return Effect::Green;
+        case T::DropRing: return Effect::Drop;
+        case T::SpiderOrb: case T::SpiderPad: return Effect::Spider;
+        case T::DashRing: return Effect::Dash;
+        case T::GravityDashRing: return Effect::GravityDash;
+        default: return {};
+    }
+}
+bool pad(GameObjectType t) {
+    using T=GameObjectType;
+    return t==T::YellowJumpPad || t==T::PinkJumpPad || t==T::RedJumpPad ||
+           t==T::GravityPad || t==T::SpiderPad;
+}
 bool active(GameObject* o) {
     return o && !o->m_isGroupDisabled && !o->m_isGroupDisabledTemp &&
            !o->m_isDisabled && !o->m_isNoTouch;
 }
 
-// Index once. Use array indices, not retained pointers to level objects.
 struct SceneIndex {
     struct Entry { float x; unsigned index; int id; };
     std::vector<Entry> entries;
-    int previousTick = -1;
-    float previousX = 0.f;
-    float speed = 1.30f;
-    WaveForecast forecast;
-    FlightPlan path;
-    int predicted = 0, pathStart = -100, reuse = 0;
-    float expectedX = 0, expectedY = 0, lastDx = 0, lastDy = 0;
+    Predictor brain;
+    Route route;
+    Motion motion;
+    int previousTick=-1, pathStart=-1, reuse=0, dashId=-1, dashEnd=-100;
+    float previousX=0, previousY=0, baseX=0, baseY=0, dx=0, up=1;
+    float floorY=90.f, ceilingY=std::numeric_limits<float>::infinity();
+    bool dashing=false, dirty=false;
+    Ref<CCDrawNode> line;
+    void detach() {
+        if(line) line->removeFromParentAndCleanup(true);
+        line=nullptr;
+    }
     void reset() {
-        previousTick = -1;
-        predicted = reuse = 0;
+        previousTick=pathStart=dashId=-1;
+        dashEnd=-100;
+        reuse=0;
+        motion={};
+        route={};
+        floorY=90.f;
+        ceilingY=std::numeric_limits<float>::infinity();
+        dashing=false;
+        dirty=true;
     }
     void build(PlayLayer* layer) {
         entries.clear();
-        auto objects = layer->m_objects;
-        if (!objects) return;
-        for (unsigned i = 0; i < objects->count(); ++i) {
-            auto o = static_cast<GameObject*>(objects->objectAtIndex(i));
-            if (!o) continue;
-            auto type = o->m_objectType;
-            if (type != GameObjectType::Solid && type != GameObjectType::Hazard &&
-                type != GameObjectType::AnimatedHazard && type != GameObjectType::Slope &&
-                !isOrb(type)) continue;
-            float x = o->getPositionX();
-            if (std::isfinite(x)) entries.push_back({x, i, o->m_uniqueID});
+        auto objects=layer->m_objects;
+        if(!objects) return;
+        for(unsigned i=0;i<objects->count();++i) {
+            auto o=static_cast<GameObject*>(objects->objectAtIndex(i));
+            if(!o) continue;
+            auto t=o->m_objectType;
+            if(t!=GameObjectType::Solid && t!=GameObjectType::Hazard &&
+               t!=GameObjectType::AnimatedHazard && t!=GameObjectType::Slope &&
+               o->m_objectID!=1829 && !effect(t)) continue;
+            float x=o->getPositionX();
+            if(std::isfinite(x)) entries.push_back({x,i,o->m_uniqueID});
         }
-        std::sort(entries.begin(), entries.end(), [](auto a, auto b) { return a.x < b.x; });
+        std::sort(entries.begin(),entries.end(),[](auto a,auto b){return a.x<b.x;});
+        if(Mod::get()->getSettingValue<bool>("show-path") && layer->m_objectLayer) {
+            line=CCDrawNode::create();
+            if(line) layer->m_objectLayer->addChild(line,1000);
+        }
     }
 
-    void fly(PlayLayer* layer, Planner& planner, int tick, std::size_t sent) {
-        auto p = layer->m_player1;
-        const float x = p->getPositionX(), y = p->getPositionY();
-        const bool mini = p->m_vehicleSize < .85f;
-        const float forward = p->m_isGoingLeft ? -1.f : 1.f;
-        const float up = p->m_isUpsideDown ? -1.f : 1.f;
-        const float dx = forward*speed, dy = up*speed*(mini ? 2.f : 1.f);
-        int age = tick-pathStart;
-        if (age < 0 || age >= reuse || std::abs(lastDx-dx) > .05f ||
-            std::abs(lastDy-dy) > .08f || std::abs(x-expectedX) > 1.f ||
-            std::abs(y-expectedY) > 1.f) {
-            forecast.walls.clear();
-            float reach = speed*WaveForecast::horizon+100.f;
-            auto it = std::lower_bound(entries.begin(),entries.end(),x-reach,
-                [](Entry const& e, float v){return e.x<v;});
-            auto objects = layer->m_objects;
-            for (; it!=entries.end() && it->x<=x+reach; ++it) {
-                if (it->index >= objects->count()) continue;
-                auto o = static_cast<GameObject*>(objects->objectAtIndex(it->index));
-                if (!active(o) || o->m_uniqueID!=it->id || o->m_isPassable ||
-                    isOrb(o->m_objectType)) continue;
-                auto const& box = o->getObjectRect();
-                float l = box.getMinX(), r = box.getMaxX();
-                float b = box.getMinY(), h = box.getMaxY();
-                bool slope = o->m_objectType == GameObjectType::Slope;
-                float radius = slope ? 0.f : o->getObjectRadius();
-                if (radius > 0) {
-                    l = o->getPositionX()-radius;
-                    r = o->getPositionX()+radius;
-                    b = o->getPositionY()-radius;
-                    h = o->getPositionY()+radius;
-                }
-                if (forward < 0) std::swap(l,r);
-                if (up < 0) std::swap(b,h);
-                Barrier wall{forward*(l-x),forward*(r-x),up*(b-y),up*(h-y)};
-                if (wall.right < -9 || wall.left > speed*WaveForecast::horizon+9 ||
-                    wall.high < -std::abs(dy)*WaveForecast::horizon-24 ||
-                    wall.low > std::abs(dy)*WaveForecast::horizon+24) continue;
-                if (slope) {
-                    wall.shape = o->slopeFloorTop() == (up > 0) ? Barrier::Floor : Barrier::Ceiling;
-                    wall.startY = up*(float(o->slopeYPos(l))-y);
-                    wall.endY = up*(float(o->slopeYPos(r))-y);
-                } else if (radius > 0) wall.shape = Barrier::Disc;
-                forecast.walls.push_back(wall);
-            }
-            path = forecast.predict(speed,mini,sent%2,planner.forecastMargin());
-            ++predicted;
-            pathStart = tick;
-            age = 0;
-            reuse = std::clamp(path.steps/3,1,8);
-            lastDx = dx;
-            lastDy = dy;
+    void draw() {
+        if(!line || !dirty) return;
+        dirty=false;
+        line->clear();
+        ccColor4F color={.12f,1.f,.21f,.85f};
+        int stride=motion.mode==Form::Wave ? 1 : 3;
+        for(int i=0;i<route.steps;i+=stride) {
+            int j=std::min(i+stride,route.steps);
+            line->drawSegment({baseX+i*dx,baseY+up*route.y[i]},
+                              {baseX+j*dx,baseY+up*route.y[j]},.9f,color);
         }
-        bool down = age < path.steps ? path.held(age) : bool(sent%2);
-        if (age < path.steps) planner.fly(tick,sent,down);
-        expectedX = x+dx;
-        expectedY = y+(down ? dy : -dy);
     }
 
-    void scan(PlayLayer* layer, Planner& planner, int tick, std::size_t sent) {
-        auto p = layer->m_player1;
-        float x = p->getPositionX(), y = p->getPositionY();
-        if (previousTick >= 0 && tick > previousTick) {
-            auto delta = std::abs(x - previousX) / (tick - previousTick);
-            if (delta > .45f && delta < 3.f) speed = delta;
-        } else speed = 1.30f;
-        previousTick = tick;
-        previousX = x;
-        auto source = p->m_isDashing && p->m_dashRing ? p->m_dashRing->m_uniqueID : -1;
-        planner.dashFrame(tick, p->m_isDashing, source, sent);
-        bool cube = !p->m_isDashing && !p->m_isShip && !p->m_isDart && !p->m_isBird &&
-                    !p->m_isBall && !p->m_isSpider && !p->m_isSwing && !p->m_isRobot;
-        planner.observeGround(tick, cube, p->m_isOnGround, p->m_isDart && !p->m_isDashing);
-        if (p->m_controlsDisabled && !p->m_isDashing) return;
-        bool touching = false;
-        auto contact = [&](GameObject* o) {
-            if (!active(o) || !isOrb(o->m_objectType)) return;
-            if (std::abs(o->getPositionX() - x) > 85.f ||
-                std::abs(o->getPositionY() - y) > 85.f) return;
-            if (p->m_isDashing && (std::abs(o->getPositionX() - x) > 25.f ||
-                                    std::abs(o->getPositionY() - y) > 25.f)) return;
-            touching = true;
-            bool dash = o->m_objectType == GameObjectType::DashRing ||
-                        o->m_objectType == GameObjectType::GravityDashRing;
-            planner.touch(tick, o->m_uniqueID, dash, p->m_usedRings.contains(o->m_uniqueID));
-        };
-        // Actual contacts include moving orbs, even far from their initial positions.
-        if (auto rings = p->m_touchingRings) {
-            for (unsigned i = 0; i < rings->count(); ++i)
-                contact(static_cast<GameObject*>(rings->objectAtIndex(i)));
-        }
-        auto objects = layer->m_objects;
-        if (!objects || p->m_isSideways) return;
-        bool ground = !p->m_isDashing && p->m_isOnGround && !p->m_isOnSlope && !p->m_isShip &&
-                      !p->m_isDart && !p->m_isBird && !p->m_isBall &&
-                      !p->m_isSpider && !p->m_isSwing && planner.canJump(tick);
-        Lookahead view{speed, p->m_vehicleSize < .85f ? 9.f : 15.f};
-        float reach = ground ? 220.f : 55.f;
-        auto it = std::lower_bound(entries.begin(), entries.end(), x - reach,
-            [](Entry const& e, float v) { return e.x < v; });
-        for (; it != entries.end() && it->x <= x + reach; ++it) {
-            if (it->index >= objects->count()) continue;
-            auto o = static_cast<GameObject*>(objects->objectAtIndex(it->index));
-            if (!active(o) || it->id != o->m_uniqueID) continue;
-            if (isOrb(o->m_objectType)) {
-                if (ground) view.orb((o->getPositionX() - x) * (p->m_isGoingLeft ? -1.f : 1.f),
-                                     (o->getPositionY() - y) * (p->m_isUpsideDown ? -1.f : 1.f));
-                // Some contacts exist only between two calls to processCommands.
-                if (std::abs(o->getPositionX() - x) <= 17.f &&
-                    std::abs(o->getPositionY() - y) <= 21.f) contact(o);
+    void collect(PlayLayer* layer, float x,float y,float forward) {
+        auto p=layer->m_player1;
+        auto& walls=brain.wave.walls;
+        walls.clear();
+        brain.rings.clear();
+        brain.stops.clear();
+        float reach=motion.speed*Route::maxSteps+140.f;
+        auto it=std::lower_bound(entries.begin(),entries.end(),x-reach,
+            [](Entry const& e,float v){return e.x<v;});
+        auto objects=layer->m_objects;
+        float half=motion.mini?9.f:15.f;
+        bool supportedByBlock=false;
+        for(;it!=entries.end() && it->x<=x+reach;++it) {
+            if(it->index>=objects->count()) continue;
+            auto o=static_cast<GameObject*>(objects->objectAtIndex(it->index));
+            if(!active(o) || o->m_uniqueID!=it->id) continue;
+            if(o->m_objectID==1829) {
+                brain.stops.emplace_back(forward*(o->getPositionX()-x),up*(o->getPositionY()-y));
                 continue;
             }
-            if (!ground || o->m_isPassable || o->m_objectType == GameObjectType::Slope) continue;
-            auto const& box = o->getObjectRect();
-            float left = box.getMinX() - x, right = box.getMaxX() - x;
-            float low = box.getMinY() - y, high = box.getMaxY() - y;
-            if (p->m_isGoingLeft) { std::swap(left, right); left = -left; right = -right; }
-            if (p->m_isUpsideDown) { std::swap(low, high); low = -low; high = -high; }
-            view.obstacle(left, right, low, high, o->m_objectType == GameObjectType::Solid);
+            auto type=o->m_objectType;
+            if(auto e=effect(type)) {
+                if(p->m_usedRings.contains(it->id)) continue;
+                float rx=forward*(o->getPositionX()-x), ry=up*(o->getPositionY()-y);
+                if(rx>=-28 && rx<reach-90 && std::abs(ry)<360 && brain.rings.size()<32)
+                    brain.rings.push_back({rx,ry,*e,pad(type)});
+                continue;
+            }
+            if(o->m_isPassable) continue;
+            auto const& box=o->getObjectRect();
+            float l=box.getMinX(),r=box.getMaxX(),b=box.getMinY(),h=box.getMaxY();
+            bool slope=type==GameObjectType::Slope;
+            float radius=slope ? 0.f : o->getObjectRadius();
+            if(radius>0) {
+                l=o->getPositionX()-radius; r=o->getPositionX()+radius;
+                b=o->getPositionY()-radius; h=o->getPositionY()+radius;
+            }
+            if(forward<0) std::swap(l,r);
+            if(up<0) std::swap(b,h);
+            Barrier w{forward*(l-x),forward*(r-x),up*(b-y),up*(h-y)};
+            if(w.right< -18 || w.left>reach-110 || w.high< -420 || w.low>420) continue;
+            w.solid=type==GameObjectType::Solid || (slope && !o->m_slopeIsHazard);
+            if(slope) {
+                w.shape=o->slopeFloorTop()==(up>0) ? Barrier::Floor : Barrier::Ceiling;
+                w.startY=up*(float(o->slopeYPos(l))-y);
+                w.endY=up*(float(o->slopeYPos(r))-y);
+            } else if(radius>0) w.shape=Barrier::Disc;
+            if(w.solid && w.left<=half && w.right>=-half &&
+                (slope || std::abs(w.high+half)<2.f)) supportedByBlock=true;
+            walls.push_back(w);
         }
-        if (ground && !touching && view.jump()) planner.obstacle(tick, p->m_isRobot);
-        if (!touching && p->m_isDart && planner.canForecast(tick,sent))
-            fly(layer,planner,tick,sent);
-        else reuse = 0;
+        // Classic ground is not always an indexed object. Derive fly bounds
+        // from the active portal when GD exposes a plausible room height.
+        float room=layer->m_gameState.m_lastModeHeight;
+        float mid=layer->m_gameState.m_portalY;
+        if(room>=120 && room<=600 && std::abs(y-mid)<room*.5f && motion.mode!=Form::Cube &&
+           motion.mode!=Form::Robot) {
+            floorY=std::max(90.f,mid-room*.5f);
+            ceilingY=floorY+room;
+        }
+        if(motion.grounded && !supportedByBlock && !p->m_isOnSlope &&
+           motion.mode!=Form::Ship && motion.mode!=Form::Wave) {
+            if(up>0) floorY=y-half;
+            else ceilingY=y+half;
+        }
+        auto boundary=[&](float v,bool lower) {
+            if(!std::isfinite(v)) return;
+            float edge=(v-y)*up;
+            bool below=lower==(up>0);
+            if((below && edge>0) || (!below && edge<0)) return;
+            Barrier w{-1000,1000,below?edge-1000:edge,below?edge:edge+1000};
+            w.solid=true;
+            walls.push_back(w);
+        };
+        boundary(floorY,true);
+        boundary(ceilingY,false);
+    }
+
+    bool decide(PlayLayer* layer,int tick,bool held) {
+        auto p=layer->m_player1;
+        float x=p->getPositionX(), y=p->getPositionY();
+        float forward=p->m_isGoingLeft?-1.f:1.f, sign=p->m_isUpsideDown?-1.f:1.f;
+        int elapsed=tick-previousTick;
+        bool continuous=previousTick>=0 && elapsed==1;
+        float vx=continuous?std::abs(x-previousX):1.30f;
+        float vy=continuous?(y-previousY)*sign:float(p->m_yVelocity)*.25f*sign;
+        previousTick=tick; previousX=x; previousY=y;
+        auto mode=movement(p);
+        if(mode==Form::None || (p->m_controlsDisabled && !p->m_isDashing) || !layer->m_objects) {
+            reuse=route.steps=0; dirty=true;
+            return p->m_isDashing && held;
+        }
+        bool mini=p->m_vehicleSize<.85f;
+        float gravity=float(p->m_gravityMod);
+        if(!(gravity>.05f && gravity<8.f)) gravity=1;
+        bool switched=mode!=motion.mode || motion.mini!=mini || sign!=up || forward*dx<0;
+        if(switched) {
+            motion={};
+            floorY=90;
+            ceilingY=std::numeric_limits<float>::infinity();
+        }
+        if(vx>.35f && vx<3.f) motion.speed=vx;
+        if(!std::isfinite(vy) || std::abs(vy)>6.f) vy=0;
+        bool ground=p->m_isOnGround;
+        // Adapt thrust and acceleration from consecutive *live* positions.
+        // Never consult another run or a saved macro.
+        if(continuous && !switched && !p->m_isDashing && !dashing && !ground) {
+            float accel=(vy-motion.vy)/gravity;
+            if(mode==Form::Cube && motion.grounded && held && vy>1.3f && vy<3.6f)
+                motion.jump=vy+motion.fall*gravity;
+            if(mode==Form::Cube && !motion.grounded && accel<-.03f && accel>-.09f)
+                motion.fall=.85f*motion.fall-.15f*accel;
+            if(mode==Form::Ship) {
+                float a=held?accel:-accel;
+                if(a>.008f && a<.09f) {
+                    auto& power=held?motion.shipUp:motion.shipDown;
+                    power=.75f*power+.25f*a;
+                }
+            }
+        }
+        if((switched || !continuous) && mini) motion.jump=2.1f;
+        if(mode==Form::Robot && held && !ground)
+            motion.thrust=motion.grounded?52:std::max(0,motion.thrust-1);
+        else motion.thrust=0;
+        motion.mode=mode; motion.mini=mini; motion.held=held;
+        motion.vy=ground?0:vy; motion.grounded=ground; motion.gravity=gravity;
+        if(p->m_isDashing) {
+            if(p->m_dashRing) dashId=p->m_dashRing->m_uniqueID;
+            if(!dashing || !continuous || tick-pathStart>=4 || switched) {
+                baseX=x; baseY=y; dx=forward*motion.speed; up=sign;
+                pathStart=tick;
+                collect(layer,x,y,forward);
+                route=brain.dash(motion,vy);
+                reuse=0; dirty=true;
+            }
+            dashing=true;
+            int i=tick-pathStart;
+            return held && (i>=route.steps || route.held(i));
+        }
+        if(dashing) {
+            dashing=false; dashEnd=tick; reuse=0;
+            return false;
+        }
+        if(auto rings=p->m_touchingRings) {
+            for(unsigned i=0;i<rings->count();++i) {
+                auto o=static_cast<GameObject*>(rings->objectAtIndex(i));
+                if(!active(o) || p->m_usedRings.contains(o->m_uniqueID)) continue;
+                auto type=o->m_objectType;
+                if(type==GameObjectType::DashRing || type==GameObjectType::GravityDashRing) {
+                    if(dashId==o->m_uniqueID && tick-dashEnd<30) continue;
+                    reuse=0;
+                    return !held;
+                }
+            }
+        }
+        int age=tick-pathStart;
+        if(!continuous || switched || age<0 || age>=reuse ||
+           std::abs(dx-forward*motion.speed)>.045f || std::abs(x-(baseX+age*dx))>1.3f ||
+           std::abs(y-(baseY+up*route.y[age]))>1.5f) {
+            dx=forward*motion.speed; up=sign;
+            baseX=x; baseY=y; pathStart=tick; age=0;
+            collect(layer,x,y,forward);
+            route=brain.predict(motion);
+            reuse=std::clamp(route.steps/4,1,8);
+            dirty=true;
+        }
+        return route.steps ? route.held(age) : (mode==Form::Wave && held);
     }
 };
 
 struct Session {
-    PlayLayer* owner = nullptr;
-    Mode mode = Mode::Off;
-    Planner planner;
+    PlayLayer* owner=nullptr;
+    Mode mode=Mode::Off;
     SceneIndex scene;
+    Macro best, recording;
     Cursor cursor;
     std::string fileName;
-    int tick = -1;
-    int skipped = 0, late = 0;
-    std::vector<int> emitted;
-    bool stalled = false;
-    bool running = false;
-    bool injecting = false;
+    int tick=-1;
+    bool running=false, injecting=false;
 
     void press(bool down) {
-        injecting = true;
-        owner->handleButton(down, 1, true);
-        injecting = false;
+        injecting=true;
+        owner->handleButton(down,1,true);
+        injecting=false;
     }
     void release() {
-        running = false;
-        if (cursor.held) press(false);
-        cursor = {};
+        running=false;
+        if(cursor.held && owner) press(false);
+        cursor={};
     }
     void stop() {
         release();
-        stalled = false;
-        mode = Mode::Off;
-        owner = nullptr;
+        scene.detach();
+        mode=Mode::Off;
+        owner=nullptr;
     }
     void restart() {
-        if (stalled) return;
-        if (!supported(owner)) {
-            stop();
-            return;
-        }
-        tick = -1;
-        skipped = late = 0;
-        emitted.clear();
-        cursor = {};
+        if(!supported(owner)) { stop(); return; }
+        tick=-1;
+        recording={};
+        cursor={};
         scene.reset();
-        if (mode == Mode::Learn) planner.plan(true);
-        else planner.trial = planner.best.edges;
-        running = true;
+        running=true;
     }
-    bool start(PlayLayer* p, Mode request) {
-        if (request == Mode::Learn && mode == Mode::Learn && p == owner && supported(p)
-            && filename(p->m_level) == fileName) {
-            // Continue a paused search without throwing away tried timings.
-            release();
-            if (stalled) planner.stale = 0;
-            stalled = false;
-            return true;
-        }
+    bool start(PlayLayer* p,Mode request) {
         stop();
-        if (!supported(p)) {
-            notice("OneBot: use Classic from 0%, one player, no Practice", true);
+        if(!supported(p)) {
+            notice("OneBot: use Classic from 0%, one player, no Practice",true);
             return false;
         }
-        fileName = filename(p->m_level);
-        auto path = Mod::get()->getSaveDir() / fileName;
-        planner = Planner(std::random_device{}());
-        if (path.exists()) {
-            auto saved = Macro::decode(file::readString(path).unwrapOr(""));
-            if (!saved) {
-                notice("OneBot: cannot read macro", true);
-                return false;
-            }
-            planner.best = std::move(*saved);
+        fileName=filename(p->m_level);
+        auto path=Mod::get()->getSaveDir()/fileName;
+        best={};
+        if(path.exists()) {
+            auto saved=Macro::decode(file::readString(path).unwrapOr(""));
+            if(!saved) { notice("OneBot: cannot read macro",true); return false; }
+            best=std::move(*saved);
         }
-        if (request == Mode::Replay && !planner.best.ticks) {
-            notice("OneBot: no macro yet. Try Learn first", true);
+        if(request==Mode::Replay && !best.ticks) {
+            notice("OneBot: no macro yet. Try Learn first",true);
             return false;
         }
-        if (request == Mode::Learn && planner.best.complete) {
-            notice("OneBot: already solved. Use Replay");
-            return false;
-        }
-        if (request == Mode::Learn) scene.build(p);
-        mode = request;
-        owner = p;
+        if(request==Mode::Learn) scene.build(p);
+        mode=request;
+        owner=p;
         return true;
     }
     void step() {
-        if (!running || owner->m_isPaused || !owner->m_player1 || owner->m_player1->m_isDead) return;
-        if (!supported(owner)) { stop(); return; }
-        // Half steps may revisit the same 240 Hz tick. Consume each edge once.
-        double time = owner->m_gameState.m_levelTime;
-        if (!std::isfinite(time) || time < 0) return;
-        if (time >= limit / 240.0) { stop(); return; }
-        int now = static_cast<int>(std::lround(time * 240.0));
-        if (now <= tick) return;
-        if (tick >= 0) skipped += now - tick - 1;
-        tick = now;
-        if (mode == Mode::Replay && tick >= planner.best.ticks) {
-            stop();
-            notice("OneBot: replay finished");
+        if(!running || owner->m_isPaused || !owner->m_player1 || owner->m_player1->m_isDead) return;
+        if(!supported(owner)) { stop(); return; }
+        double time=owner->m_gameState.m_levelTime;
+        if(!std::isfinite(time) || time<0) return;
+        if(time>=limit/240.0) { stop(); return; }
+        int now=static_cast<int>(std::lround(time*240.0));
+        if(now<=tick) return;
+        tick=now;
+        if(mode==Mode::Replay) {
+            if(tick>=best.ticks) { stop(); notice("OneBot: replay finished"); return; }
+            cursor.advance(best.edges,tick,[this](bool down){press(down);});
             return;
         }
-        if (mode == Mode::Learn) scene.scan(owner, planner, tick, cursor.next);
-        cursor.advance(planner.trial, tick, [this](bool down) {
-            if (planner.trial[cursor.next-1] != tick) ++late;
-            emitted.push_back(tick);
+        bool down=scene.decide(owner,tick,cursor.held);
+        if(down!=cursor.held) {
+            cursor.held=down;
+            recording.edges.push_back(tick);
             press(down);
-        });
+        }
     }
-    void finish(bool won, int objectId = -1) {
-        if (!running) return;
-        release();
-        if (mode == Mode::Replay) { stop(); return; }
-        // Save the inputs actually delivered to GD, even if the level clock jumped.
-        planner.trial = emitted;
-        auto at = [&](std::size_t n) { return emitted.size() >= n ? emitted[emitted.size()-n] : -1; };
-        auto const& dash = planner.lastDash();
-        if (auto player = owner->m_player1) {
-            log::info("OneBot try {}: tick {} xy {:.1f},{:.1f} object {} ground {} "
-                      "tail {} {} {} {} dash {} {} gaps {} late {} forecasts {}",
-                      planner.attempts, tick, player->getPositionX(), player->getPositionY(),
-                      objectId, planner.lastGround(), at(4), at(3), at(2), at(1),
-                      dash.press, dash.end, skipped, late, scene.predicted);
-        }
-        if (owner->m_player1 && planner.finish(tick + 1, form(owner->m_player1), won)) {
-            auto path = Mod::get()->getSaveDir() / fileName;
-            if (file::writeStringSafe(path, planner.best.encode()).isErr()) {
-                notice("OneBot: failed to save macro", true);
-                stop();
-                return;
-            }
-            log::info("OneBot saved {} at tick {}", fileName, tick);
-            if (won) notice("OneBot: complete macro saved!");
-        }
-        if (won) stop();
-        else if (planner.stale >= Planner::maxStale) {
-            auto layer = owner;
-            stalled = true;
-            Loader::get()->queueInMainThread([layer] {
-                if (PlayLayer::get() != layer || !layer || layer->m_isPaused) return;
-                layer->pauseGame(false);
-                notice("OneBot paused. Press Learn to continue", true);
-            });
-        }
+    void finish(bool won) {
+        if(!running) return;
+        auto layer=owner;
+        bool predicting=mode==Mode::Learn;
+        stop();
+        if(!predicting || tick<0) return;
+        recording.ticks=tick+1;
+        recording.complete=won;
+        recording.kind=form(layer->m_player1);
+        if(improve(best,recording)) {
+            auto path=Mod::get()->getSaveDir()/fileName;
+            if(file::writeStringSafe(path,best.encode()).isErr())
+                notice("OneBot: failed to save macro",true);
+            else notice(won?"OneBot: complete macro saved":"OneBot: best run saved");
+        } else notice("OneBot: previous macro kept");
+        // One prediction run per request. Never retry a failed path on a loop.
+        if(!won) Loader::get()->queueInMainThread([layer] {
+            if(PlayLayer::get()==layer && !layer->m_isPaused) layer->pauseGame(false);
+        });
     }
 };
 Session bot;
 }
 
 class $modify(OneBotPlay, PlayLayer) {
+    void postUpdate(float dt) {
+        PlayLayer::postUpdate(dt);
+        if(bot.owner==this && bot.mode==Mode::Learn) bot.scene.draw();
+    }
     void resetLevel() {
         if (bot.owner == this) bot.release();
         PlayLayer::resetLevel();
         if (bot.owner == this) bot.restart();
     }
     void destroyPlayer(PlayerObject* player, GameObject* cause) {
-        int objectId = (bot.owner == this && cause) ? cause->m_objectID : -1;
         PlayLayer::destroyPlayer(player, cause);
-        if (bot.owner == this && player && player->m_isDead) bot.finish(false, objectId);
+        if (bot.owner == this && player && player->m_isDead) bot.finish(false);
     }
     void levelComplete() {
         if (bot.owner == this) bot.finish(true);
@@ -412,14 +462,10 @@ class $modify(OneBotPause, PauseLayer) {
         add("Learn", -68.f, menu_selector(OneBotPause::learn), "GJ_button_01.png");
         add("Replay", 0.f, menu_selector(OneBotPause::replay), "GJ_button_05.png");
         add("Stop", 68.f, menu_selector(OneBotPause::halt), "GJ_button_06.png");
-        std::string status = "OneBot 0.4.0  OFF";
+        std::string status = "OneBot 0.5.0  OFF";
         if (bot.owner && bot.owner == PlayLayer::get()) {
-            status = bot.stalled ? "OneBot PAUSED" :
-                     (bot.mode == Mode::Learn ? "OneBot LEARN" : "OneBot REPLAY");
-            status += fmt::format("  Best {:.2f}s", bot.planner.best.ticks / 240.);
-            if (bot.mode == Mode::Learn)
-                status += fmt::format("  Try {}  Stuck {}/{}", bot.planner.attempts,
-                                      bot.planner.stale, Planner::maxStale);
+            status = bot.mode == Mode::Learn ? "OneBot PREDICT" : "OneBot REPLAY";
+            status += fmt::format("  Best {:.2f}s", bot.best.ticks / 240.);
         }
         auto label = CCLabelBMFont::create(status.c_str(), "goldFont.fnt");
         label->setScale(.34f);

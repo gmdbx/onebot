@@ -12,6 +12,7 @@ struct Barrier {
     float left, right, low, high;
     enum Shape { Box, Disc, Floor, Ceiling } shape = Box;
     float startY = 0, endY = 0;
+    bool solid = false;
 
     // Vertical band occupied at x, expanded for the player's half-width.
     bool band(float x, float half, float& bottom, float& top) const {
