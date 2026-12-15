@@ -37,7 +37,7 @@ static void trajectoryTests() {
                 forecast.walls.push_back({gate-1,gate+1,center+14,2000});
             }
             auto plan=forecast.predict(speed,mini,held);
-            assert(plan.steps==64);
+            assert(plan.steps==128);
             for (int j=0; j<8; ++j) {
                 turns += held!=plan.held(j);
                 held = plan.held(j);
@@ -66,37 +66,37 @@ static void groundTests() {
     auto& walls=model.wave.walls;
     walls={solid(-500,500,-60,-15)};
     auto straight=model.predict(m);
-    assert(straight.steps==160 && straight.down.none());
+    assert(straight.steps==320 && straight.down.none());
     walls.push_back({74,80,-15,8});
     auto jump=model.predict(m);
-    assert(jump.steps==160 && jump.y[58]>23 && jump.y[159]==0);
+    assert(jump.steps==320 && jump.y[58]>23 && jump.y[159]==0);
     // A wall that requires a taller robot jump than a cube can make.
     walls[1]={93,102,-15,77};
-    assert(model.predict(m).steps<160);
+    assert(model.predict(m).steps<320);
     m.mode=Form::Robot;
     auto robot=model.predict(m);
-    assert(robot.steps==160 && robot.down.count()>=24 && robot.y[75]>92);
+    assert(robot.steps==320 && robot.down.count()>=24 && robot.y[75]>92);
     for(auto mode : {Form::Ball,Form::Spider}) {
         m.mode=mode;
         walls={solid(-500,500,-60,-15),solid(-500,500,105,150),
                {86,98,-15,12},{164,174,79,105}};
         auto route=model.predict(m);
-        assert(route.steps==160 && route.y[70]>27 && route.y[130]<64);
+        assert(route.steps==320 && route.y[70]>27 && route.y[130]<64);
         if(mode==Form::Spider) assert(route.y[70]==90 && route.y[130]==0);
     }
     m.mode=Form::Cube;
     walls={solid(-500,50,-60,-15),solid(125,500,-60,-15)};
     auto gap=model.predict(m);
-    assert(gap.steps==160 && gap.down.any() && gap.y[150]==0);
+    assert(gap.steps==320 && gap.down.any() && gap.y[150]==0);
     walls={solid(-500,500,-60,-15),solid(-500,500,32,55)};
     model.rings={{40,0,Effect::Yellow}};
     assert(model.predict(m).down.none());
     m.grounded=false;
     m.vy=-1;
     model.rings={{3,0,Effect::Yellow}};
-    walls={{20,40,-160,-12}};
+    walls={{20,40,-160,-12},solid(41,500,-60,-15)};
     auto boosted=model.predict(m);
-    assert(boosted.steps==160 && boosted.held(0) && boosted.y[20]>20);
+    assert(boosted.steps==320 && boosted.held(0) && boosted.y[20]>20);
 }
 static void flightTests() {
     for(Form mode:{Form::Ship,Form::UFO}) {
@@ -106,10 +106,82 @@ static void flightTests() {
         m.mode=mode;
         model.wave.walls={{-30,200,65,140},{-30,200,-140,-65},{69,75,-65,2}};
         auto path=model.predict(m);
-        assert(path.steps==96 && path.down.any() && path.y[55]>16);
+        assert(path.steps==192 && path.down.any() && path.y[55]>16);
         for(int t=1;t<=96;t++) assert(std::abs(path.y[t])<54);
     }
 }
+static void lookaheadTests() {
+    Predictor model;
+    Motion m;
+    auto& walls=model.wave.walls;
+    // The branch straight ahead becomes a dead end outside the old
+    // horizon. Check both orientations, including the second input word.
+    m.mode=Form::Wave;
+    m.speed=1;
+    for(bool up:{false,true}) {
+        m.held=up;
+        walls={{30,112,-4,4},{88,112,up?4.f:-180.f,up?180.f:-4.f}};
+        auto path=model.predict(m);
+        assert(path.steps==128 && (up?path.y[30]<-9:path.y[30]>9));
+        float y=0;
+        for(int i=0;i<path.steps;++i) {
+            y+=path.held(i)?1.f:-1.f;
+            assert(path.y[i+1]==y && path.x[i+1]==i+1);
+            for(auto const& w:walls)
+                assert(i+1<w.left-5 || i+1>w.right+5 || y<w.low-5 || y>w.high+5);
+        }
+    }
+
+    // Fast portal before the spike, slow portal afterwards. Deliberately
+    // supply them out of order, then check every contact from the inputs.
+    m={};
+    m.speed=1.f;
+    walls={solid(-1000,1000,-60,-15),{113,119,-5,5}};
+    model.portals={{200,Predictor::portalSpeed(200)},{32,Predictor::portalSpeed(1334)}};
+    auto path=model.predict(m);
+    assert(path.steps==320 && path.down.any());
+    float x=0,y=0,v=0;
+    for(int i=0;i<path.steps;++i) {
+        if(y==0 && path.held(i)) v=2.795f;
+        v-=.05989f;
+        y+=v;
+        if(y<0) y=v=0;
+        x+=x<32 ? 1.f : x<200 ? 2.4f : 251.16f/240;
+        assert(std::abs(x-path.x[i+1])<.001f);
+        assert(x<98 || x>134 || y>20);
+    }
+    model.portals.clear();
+    assert(model.predict(m).x[320]==320.f);
+
+    // Replan every eight ticks over four successive jumps. A late
+    // take-off for the first spike leaves no room for the last one.
+    m={};
+    for(int gap=102;gap<=114;gap+=2) for(int offset=85;offset<=130;++offset) {
+        x=y=v=0;
+        m.held=false;
+        int age=8;
+        while(x<offset+3*gap+20) {
+            if(age>=8 || age>=path.steps) {
+                walls={solid(-1000,1000,-60-y,-15-y)};
+                for(int j=0;j<4;++j)
+                    walls.push_back({offset+gap*j-x-3,offset+gap*j-x+3,-5-y,5-y});
+                m.grounded=y==0;
+                m.vy=v;
+                path=model.predict(m);
+                age=0;
+            }
+            m.held=path.held(age++);
+            if(y==0 && m.held) v=2.795f;
+            v-=.05989f;
+            x+=1.3f;
+            y+=v;
+            if(y<=0) y=v=0;
+            for(int j=0;j<4;++j)
+                assert(std::abs(x-offset-j*gap)>18 || y>20);
+        }
+    }
+}
+
 static void recordTests() {
     Macro best=*Macro::decode("ONEBOT1 240 400 0 2 105 205 341 378 392");
     auto saved=best.encode();
@@ -130,13 +202,13 @@ static void dashTests() {
     motion.grounded=false;
     brain.wave.walls={{70,110,-6,20}};
     auto drop=brain.dash(motion,0);
-    assert(drop.steps==64 && drop.held(0) && !drop.held(40) && drop.y[50]<-21);
+    assert(drop.steps==128 && drop.held(0) && !drop.held(40) && drop.y[50]<-21);
     brain.stops={{50,0}};
     auto stop=brain.dash(motion,0);
     assert(stop.steps>0 && stop.steps<40 && stop.held(stop.steps-1));
     brain.stops.clear();
     auto above=brain.dash(motion,1.3f);
-    assert(above.steps==64 && above.held(63));
+    assert(above.steps==128 && above.held(127));
 }
 static void catalogTests() {
     namespace fs=std::filesystem;
@@ -205,6 +277,7 @@ static void timingTests() {
 int main() {
     catalogTests();
     timingTests();
+    lookaheadTests();
     dashTests();
     trajectoryTests();
     groundTests();

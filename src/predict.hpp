@@ -22,7 +22,8 @@ struct Motion {
 };
 
 struct Route {
-    static constexpr int maxSteps = 160;
+    static constexpr int maxSteps=320, flightSteps=192, dashSteps=128;
+    std::array<float,maxSteps+1> x{};
     std::bitset<maxSteps> down;
     std::array<float,maxSteps+1> y{};
     int steps = 0;
@@ -50,17 +51,33 @@ class Predictor {
     float half=15;
     int horizon=H;
 
+    std::array<float,H+1> travel{};
     void prepare() {
+        // Classic, in-lane speed portals. Rebuild the tick positions in
+        // travel order so every branch shares the same horizontal axis.
+        float speed=m.speed;
+        std::sort(portals.begin(),portals.end());
+        auto portal=portals.begin();
+        for(int t=1;t<=horizon;++t) {
+            travel[t]=portals.empty() ? t*m.speed : travel[t-1]+speed;
+            while(portal!=portals.end() && portal->first<=travel[t]) {
+                speed=portal->second;
+                ++portal;
+            }
+        }
+        auto firstTick=[&](float x) {
+            return int(std::lower_bound(travel.begin(),travel.begin()+horizon+1,x)-travel.begin());
+        };
         for(int i=0;i<=horizon;i++) {
             columns[i].bands.clear();
             columns[i].rings=0;
         }
         for(auto const& w:wave.walls) {
             if(!std::isfinite(w.left) || !std::isfinite(w.right)) continue;
-            int first=int(std::clamp((w.left-half)/m.speed,0.f,float(horizon)));
-            int last=int(std::clamp((w.right+half)/m.speed+1,0.f,float(horizon)));
+            int first=firstTick(w.left-half-.001f);
+            int last=std::min(horizon,firstTick(w.right+half+.001f));
             for(int t=first;t<=last;++t) {
-                float lo,hi,x=t*m.speed;
+                float lo,hi,x=travel[t];
                 if(!w.band(x,half,lo,hi) || !std::isfinite(lo) || !std::isfinite(hi)) continue;
                 bool core = x+half*.27f>w.left && x-half*.27f<w.right;
                 bool slope = w.shape==Barrier::Floor || w.shape==Barrier::Ceiling;
@@ -69,8 +86,8 @@ class Predictor {
         }
         for(unsigned i=0;i<rings.size() && i<32;++i) {
             auto const& r=rings[i];
-            for(int t=0;t<=horizon;++t)
-                if(std::abs(t*m.speed-r.x)<=half+(r.pad?10:12))
+            float radius=half+(r.pad?10:12);
+            for(int t=firstTick(r.x-radius);t<=horizon && travel[t]<=r.x+radius;++t)
                     columns[t].rings |= 1u<<i;
         }
     }
@@ -129,11 +146,11 @@ class Predictor {
         if(!impulse) {
             switch(m.mode) {
                 case Form::Ship:
-                    a.v=std::clamp(a.v+(hold?m.shipUp:-m.shipDown)*m.gravity,-2.8f,2.8f);
+                    a.v=std::clamp(a.v+a.sign*(hold?m.shipUp:-m.shipDown)*m.gravity,-2.8f,2.8f);
                     break;
                 case Form::UFO:
-                    if(press) a.v=2.16f*scale;
-                    else a.v=std::max(-2.9f,a.v-g*.79f);
+                    if(press) a.v=a.sign*2.16f*scale;
+                    else a.v=a.sign*std::max(-2.9f,a.sign*a.v-g*.79f);
                     break;
                 case Form::Ball:
                     if(press && a.ground) {
@@ -167,7 +184,7 @@ class Predictor {
         // Solve supporting faces before side hits, including adjacent tiles.
         for(auto b:columns[t+1].bands) {
             if(!b.solid) continue;
-            float tol=b.slope && wasOn ? m.speed*2+1.f : .55f;
+            float tol=b.slope && wasOn ? (travel[t+1]-travel[t])*2+1.f : .55f;
             float floor=b.high+half, roof=b.low-half;
             if((a.sign>0 || m.mode==Form::Ship) && a.v<=0 && old>=floor-tol &&
                a.y<=floor+(b.slope?tol:0.f)) {
@@ -189,7 +206,7 @@ class Predictor {
                 space=std::min(space,gap);
             }
         }
-        if(a.sign>0 && a.y < -310.f) return false;
+        if(a.sign*a.y < -310.f) return false;
         float nearCost=20-space;
         a.cost+=nearCost*nearCost*.002f;
         if(m.mode==Form::Ship || m.mode==Form::UFO)
@@ -198,10 +215,14 @@ class Predictor {
         return true;
     }
 
-    static bool similar(State const& l, State const& r) {
+    bool similar(State const& l, State const& r) const {
+        // Close velocities can still be different launch ticks. In
+        // particular a new ball flip must not evict every older flip.
+        bool flight=m.mode==Form::Ship || m.mode==Form::UFO;
         return l.sign==r.sign && l.ground==r.ground && l.held==r.held &&
-               std::abs(l.y-r.y)<3.f && std::abs(l.v-r.v)<.14f &&
-               std::abs(l.burn-r.burn)<6 && l.used==r.used;
+               std::abs(l.y-r.y)<(flight?1.5f:.6f) &&
+               std::abs(l.v-r.v)<(flight?.06f:.025f) &&
+               std::abs(l.burn-r.burn)<2 && l.used==r.used;
     }
 
     // On ordinary cube terrain a jump has no mid-air choices. Try every
@@ -226,6 +247,7 @@ class Predictor {
     std::array<Landings,H> landings;
     Route cubePath(State const& start) {
         Route result;
+        result.x=travel;
         for(auto& set:landings) set.size=0;
         landings[0].add(start);
         float score=std::numeric_limits<float>::infinity();
@@ -248,6 +270,35 @@ class Predictor {
             }
             if(t==horizon) { result.steps=t; return result; }
         }
+        // A flat runway has just one possible jump arc. Integrate it once
+        // and reuse its heights for every launch, still checking each
+        // hazard tick. Fall back to the full solver for gaps, pads, slopes
+        // or other platforms, including a change in supporting height.
+        std::array<float,H+1> arc{}, velocity{}, danger{};
+        int duration=0;
+        bool runway=start.ground && rings.empty();
+        for(int t=1;runway && t<=horizon;++t) {
+            bool floor=false;
+            danger[t]=-20;
+            for(auto b:columns[t].bands) {
+                if(b.solid) {
+                    if(b.slope || b.high!=-half) { runway=false; break; }
+                    floor=true;
+                } else if(b.low<=half) danger[t]=std::max(danger[t],b.high+half);
+                else { runway=false; break; }
+            }
+            runway=runway && floor;
+        }
+        if(runway) {
+            float v=m.jump;
+            for(int j=1;j<=horizon;++j) {
+                v=std::clamp(v-m.fall*m.gravity,-3.9f,3.9f);
+                duration=j;
+                if(arc[j-1]+v<=0) break;
+                arc[j]=arc[j-1]+v;
+                velocity[j]=v;
+            }
+        }
         for(int t=0;t<horizon;++t) {
             auto const& set=landings[t];
             for(int i=0;i<set.size;++i) {
@@ -256,10 +307,30 @@ class Predictor {
                     State a=prior;
                     int j=t;
                     bool hit=false;
-                    do {
-                        if(!step(a,j,jump && j==t)) {hit=true;break;}
-                        ++j;
-                    } while(j<horizon && !a.ground);
+                    if(runway && jump) {
+                        a.keys[t]=true;
+                        if(!a.held) a.cost+=.85f;
+                        int end=std::min(t+duration,horizon);
+                        while(j<end) {
+                            int k=j+1-t;
+                            float space=arc[k]-danger[j+1];
+                            if(space<=0) {hit=true;break;}
+                            float penalty=std::max(0.f,20.f-space);
+                            a.cost+=penalty*penalty*.002f;
+                            if(k==2) a.cost+=.08f;
+                            if(arc[k]>0) a.cost+=.006f;
+                            ++j;
+                        }
+                        a.y=arc[j-t];
+                        a.v=velocity[j-t];
+                        a.ground=a.y==0;
+                        a.held=j==t+1;
+                    } else {
+                        do {
+                            if(!step(a,j,jump && j==t)) {hit=true;break;}
+                            ++j;
+                        } while(j<horizon && !a.ground);
+                    }
                     if(j==horizon) consider(a,j);
                     else if(!hit) landings[j].add(a);
                     else if(j>result.steps) consider(a,j);
@@ -277,19 +348,32 @@ public:
     WaveForecast wave;
     std::vector<Ring> rings;
     std::vector<std::pair<float,float>> stops;
+    std::vector<std::pair<float,float>> portals;
+    static float portalSpeed(int id) {
+        switch(id) {
+            case 200: return 251.16f/240;
+            case 201: return 311.58f/240;
+            case 202: return 387.42f/240;
+            case 203: return 468.f/240;
+            case 1334: return 576.f/240;
+            default: return 0;
+        }
+    }
 
     // At a live dash use the measured direction. Check the straight hold
     // first, then compare release arcs only if an impact precedes the stop.
     Route dash(Motion const& state, float rise) const {
         Route best;
-        constexpr int span=64;
+        constexpr int span=Route::dashSteps;
         float size=state.mini?9.f:15.f;
-        for(int release=span;release>=0;release-=2) {
+        int firstClear=-1;
+        for(int release=span;release>=0;--release) {
             Route candidate;
             float v=0;
             for(int i=0;i<span;++i) {
                 bool hold=i<release;
                 float x=(i+1)*state.speed;
+                candidate.x[i+1]=x;
                 if(!hold) v=std::max(-3.9f,v-state.fall*state.gravity);
                 float y=candidate.y[i]+(hold?rise:v);
                 bool stop=false, hit=false;
@@ -316,7 +400,17 @@ public:
                 candidate.steps=i+1;
             }
             if(candidate.steps>best.steps) best=candidate;
-            if(best.steps==span) break;
+            if(release==span) {
+                if(best.steps==span) break;
+                // All later releases hit the same obstacle while held.
+                release=best.steps+1;
+            } else if(candidate.steps==span) {
+                // Prefer up to two extra ticks of clearance, but only
+                // if those earlier releases also survive the whole arc.
+                if(firstClear<0) firstClear=release;
+                best=candidate;
+            }
+            if(firstClear>=0 && release<=firstClear-2) break;
         }
         return best;
     }
@@ -331,14 +425,16 @@ public:
             result.steps=f.steps;
             for(int i=0;i<f.steps;++i) {
                 result.down[i]=f.held(i);
+                result.x[i+1]=(i+1)*m.speed;
                 result.y[i+1]=result.y[i]+(f.held(i)?1:-1)*m.speed*(m.mini?2:1);
             }
             return result;
         }
         half=m.mini?9.f:15.f;
         if(m.mode==Form::Ship) half*=.78f;
-        horizon=(m.mode==Form::Ship || m.mode==Form::UFO) ? 96 : H;
+        horizon=(m.mode==Form::Ship || m.mode==Form::UFO) ? Route::flightSteps : H;
         prepare();
+        result.x=travel;
         State start;
         start.ground=m.grounded;
         start.v=m.vy;
@@ -352,8 +448,11 @@ public:
         }
         current[0]=start;
         int count=1;
-        int interval=m.mode==Form::Cube ? 2 : 4;
-        for(int t=0;t<horizon;t+=interval) {
+        // Resolve immediate decisions one physics tick at a time, then
+        // thin out the input choices (never the collision checks).
+        for(int t=0;t<horizon;) {
+            int interval=t<12 ? 1 : (t<40 || m.mode==Form::Cube ? 2 : 4);
+            interval=std::min(interval,horizon-t);
             int n=0;
             for(int i=0;i<count;++i) {
                 auto const& p=current[i];
@@ -377,7 +476,9 @@ public:
             for(int pass=0;pass<2 && count<width;++pass) {
                 for(int i=0;i<n && count<width;++i) {
                     if(chosen[i]) continue;
-                    int bin=int(std::clamp((options[i].y+options[i].v*6.f)/8.f+64,0.f,127.f));
+                    bool ship=m.mode==Form::Ship;
+                    float projected=options[i].y+options[i].v*(ship?24.f:6.f);
+                    int bin=int(std::clamp(projected/(ship?3.f:8.f)+64,0.f,127.f));
                     if(!pass && seen[bin]) continue;
                     bool duplicate=false;
                     if(pass) for(int j=0;j<count;++j)
@@ -393,6 +494,7 @@ public:
                 result.down=current[0].keys;
                 result.steps=t+interval;
             }
+            t+=interval;
         }
         // Recreate only the winning curve for live feedback and rendering.
         for(int t=0;t<result.steps;++t) {

@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -37,22 +38,23 @@ struct Barrier {
 };
 
 struct FlightPlan {
-    std::uint64_t inputs = 0;
+    static constexpr int limit=128;
+    std::bitset<limit> inputs;
     int steps = 0;
     bool held(int step) const {
-        return step >= 0 && step < steps && ((inputs >> step) & 1);
+        return step >= 0 && step < steps && inputs[step];
     }
 };
 
 // For constant wave speed every path reaches one of t+1 heights after
 // t ticks. Keep the cheapest path per height AND incoming direction.
-// A 64-tick search visits at most 4160 states instead of 2^64 paths.
+// Only the current and previous rows need to be kept.
 struct WaveForecast {
-    static constexpr int horizon = 64;
+    static constexpr int horizon = FlightPlan::limit;
     static constexpr float inf = 1e9f;
     struct State {
         float cost;
-        std::uint64_t inputs;
+        std::bitset<horizon> inputs;
     };
     using Row = std::array<std::array<State,2>,horizon+1>;
     Row rows[2];
@@ -100,7 +102,7 @@ struct WaveForecast {
                     auto s = parents[change ? !d : d];
                     if (s.cost >= inf) continue;
                     s.cost += penalty + (change ? 3.f : 0.f);
-                    if (d) s.inputs |= std::uint64_t(1) << (t-1);
+                    if (d) s.inputs[t-1] = true;
                     next[i][d] = s;
                     float score = s.cost + std::abs(y)*.021f;
                     if (score < winner) {

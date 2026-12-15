@@ -80,6 +80,9 @@ bool active(GameObject* o) {
 struct SceneIndex {
     struct Entry { float x; unsigned index; int id; };
     std::vector<Entry> entries;
+    struct SpeedGate { float left,right,low,high,speed; };
+    std::vector<SpeedGate> gates;
+    std::vector<std::pair<float,float>> crossings;
     Predictor brain;
     Route route;
     Motion motion;
@@ -113,7 +116,7 @@ struct SceneIndex {
             auto t=o->m_objectType;
             if(t!=GameObjectType::Solid && t!=GameObjectType::Hazard &&
                t!=GameObjectType::AnimatedHazard && t!=GameObjectType::Slope &&
-               o->m_objectID!=1829 && !effect(t)) continue;
+               o->m_objectID!=1829 && !Predictor::portalSpeed(o->m_objectID) && !effect(t)) continue;
             float x=o->getPositionX();
             if(std::isfinite(x)) entries.push_back({x,i,o->m_uniqueID});
         }
@@ -129,11 +132,16 @@ struct SceneIndex {
         dirty=false;
         line->clear();
         ccColor4F color={.12f,1.f,.21f,.85f};
-        int stride=motion.mode==Form::Wave ? 1 : 3;
-        for(int i=0;i<route.steps;i+=stride) {
-            int j=std::min(i+stride,route.steps);
-            line->drawSegment({baseX+i*dx,baseY+up*route.y[i]},
-                              {baseX+j*dx,baseY+up*route.y[j]},.9f,color);
+        float forward=dx<0?-1.f:1.f;
+        for(int i=0;i<route.steps;) {
+            int j=i+1;
+            // Keep every corner of the wave, collapse straight sections.
+            float slope=(route.y[j]-route.y[i])/(route.x[j]-route.x[i]);
+            while(j<route.steps && std::abs(route.y[j+1]-route.y[i]-
+                  slope*(route.x[j+1]-route.x[i]))<.35f) ++j;
+            line->drawSegment({baseX+forward*route.x[i],baseY+up*route.y[i]},
+                              {baseX+forward*route.x[j],baseY+up*route.y[j]},.9f,color);
+            i=j;
         }
     }
 
@@ -143,16 +151,36 @@ struct SceneIndex {
         walls.clear();
         brain.rings.clear();
         brain.stops.clear();
-        float reach=motion.speed*Route::maxSteps+140.f;
-        auto it=std::lower_bound(entries.begin(),entries.end(),x-reach,
+        brain.portals.clear();
+        gates.clear();
+        bool flight=motion.mode==Form::Ship || motion.mode==Form::UFO;
+        int span=p->m_isDashing ? Route::dashSteps : motion.mode==Form::Wave ?
+            WaveForecast::horizon : flight ? Route::flightSteps : Route::maxSteps;
+        float reach=std::max(motion.speed,2.4f)*span+140.f;
+        float from=x-(forward<0?reach:160.f), to=x+(forward>0?reach:160.f);
+        auto it=std::lower_bound(entries.begin(),entries.end(),from,
             [](Entry const& e,float v){return e.x<v;});
         auto objects=layer->m_objects;
         float half=motion.mini?9.f:15.f;
         bool supportedByBlock=false;
-        for(;it!=entries.end() && it->x<=x+reach;++it) {
+        for(;it!=entries.end() && it->x<=to;++it) {
             if(it->index>=objects->count()) continue;
             auto o=static_cast<GameObject*>(objects->objectAtIndex(it->index));
             if(!active(o) || o->m_uniqueID!=it->id) continue;
+            if(float speed=Predictor::portalSpeed(o->m_objectID)) {
+                if(!p->m_isDashing && motion.mode!=Form::Wave) {
+                    auto const& rect=o->getObjectRect();
+                    float entry=forward*(float(forward>0?rect.getMinX():rect.getMaxX())-x)-half;
+                    float exitX=forward*(float(forward>0?rect.getMaxX():rect.getMinX())-x)+half;
+                    float low=up*(float(rect.getMinY())-y), high=up*(float(rect.getMaxY())-y);
+                    if(up<0) std::swap(low,high);
+                    if(entry>0 && entry<=reach && exitX>=entry && low<=high) {
+                        gates.push_back({entry,exitX,low-half,high+half,speed});
+                        if(low<=half && high>=-half) brain.portals.emplace_back(entry,speed);
+                    }
+                }
+                continue;
+            }
             if(o->m_objectID==1829) {
                 brain.stops.emplace_back(forward*(o->getPositionX()-x),up*(o->getPositionY()-y));
                 continue;
@@ -215,6 +243,28 @@ struct SceneIndex {
         boundary(ceilingY,false);
     }
 
+    void plan() {
+        route=brain.predict(motion);
+        if(gates.empty() || !route.steps) return;
+        // A jump can miss a gate on the ground or enter a higher one.
+        // Correct the schedule once against the chosen arc, not on every
+        // branch of the search.
+        crossings.clear();
+        for(auto gate:gates) {
+            for(int t=1;t<=route.steps && route.x[t]<=gate.right;++t) {
+                if(route.x[t]<gate.left || route.y[t]<gate.low || route.y[t]>gate.high) continue;
+                float entry=route.x[t-1]<gate.left ? gate.left : route.x[t];
+                crossings.emplace_back(entry,gate.speed);
+                break;
+            }
+        }
+        std::sort(crossings.begin(),crossings.end());
+        if(crossings!=brain.portals) {
+            brain.portals.swap(crossings);
+            route=brain.predict(motion);
+        }
+    }
+
     bool decide(PlayLayer* layer,int tick,bool held) {
         auto p=layer->m_player1;
         float x=p->getPositionX(), y=p->getPositionY();
@@ -263,11 +313,14 @@ struct SceneIndex {
         if(mode==Form::Robot && held && !ground)
             motion.thrust=motion.grounded?52:std::max(0,motion.thrust-1);
         else motion.thrust=0;
+        bool gravityChanged=std::abs(motion.gravity-gravity)>.005f;
         motion.mode=mode; motion.mini=mini; motion.held=held;
         motion.vy=ground?0:vy; motion.grounded=ground; motion.gravity=gravity;
         if(p->m_isDashing) {
             if(p->m_dashRing) dashId=p->m_dashRing->m_uniqueID;
-            if(!dashing || !continuous || tick-pathStart>=4 || switched) {
+            if(!dashing || !continuous || tick-pathStart>=4 || switched ||
+               std::abs(dx-forward*motion.speed)>.045f ||
+               std::abs(y-baseY-up*route.y[tick-pathStart])>.6f) {
                 baseX=x; baseY=y; dx=forward*motion.speed; up=sign;
                 pathStart=tick;
                 collect(layer,x,y,forward);
@@ -295,14 +348,18 @@ struct SceneIndex {
             }
         }
         int age=tick-pathStart;
-        if(!continuous || switched || landed || age<0 || age>=reuse ||
-           std::abs(dx-forward*motion.speed)>.045f || std::abs(x-(baseX+age*dx))>1.3f ||
-           std::abs(y-(baseY+up*route.y[age]))>(mode==Form::Cube?.65f:1.5f)) {
+        if(!continuous || switched || landed || gravityChanged || age<=0 || age>=reuse ||
+           std::abs(dx-forward*motion.speed)>.045f ||
+           std::abs(x-baseX-forward*route.x[age])>.6f ||
+           std::abs(y-baseY-up*route.y[age])>.55f ||
+           std::abs(vy-(route.y[age]-route.y[age-1]))>.18f) {
             dx=forward*motion.speed; up=sign;
             baseX=x; baseY=y; pathStart=tick; age=0;
             collect(layer,x,y,forward);
-            route=brain.predict(motion);
-            reuse=std::clamp(route.steps/4,1,mode==Form::Cube && ground ? 4 : 8);
+            plan();
+            // Even when a plan is reused, check the measured velocity and
+            // position every tick. Refresh more often around interactions.
+            reuse=std::clamp(route.steps/4,1,brain.rings.empty() ? 8 : 4);
             dirty=true;
         }
         return route.steps ? route.held(age) : (mode==Form::Wave && held);
@@ -528,7 +585,7 @@ class MacroBrowser final : public geode::Popup {
                 } else {
                     if(bot.owner && bot.fileName==e.file) {
                         bot.stop();
-                        if(self->status) self->status->setString("OneBot 0.6.0  OFF");
+                        if(self->status) self->status->setString("OneBot 0.7.0  OFF");
                     }
                     Mod::get()->setSavedValue("name-"+e.file,std::string{});
                     notice("OneBot: macro deleted");
@@ -630,7 +687,7 @@ class $modify(OneBotPause, PauseLayer) {
         add("Replay", -34.f, menu_selector(OneBotPause::replay), "GJ_button_05.png");
         add("Stop", 34.f, menu_selector(OneBotPause::halt), "GJ_button_06.png");
         add("Macros", 102.f, menu_selector(OneBotPause::macros), "GJ_button_04.png");
-        std::string status = "OneBot 0.6.0  OFF";
+        std::string status = "OneBot 0.7.0  OFF";
         if (bot.owner && bot.owner == PlayLayer::get()) {
             status = bot.mode == Mode::Learn ? "OneBot PREDICT" : "OneBot REPLAY";
             status += fmt::format("  Best {:.2f}s", bot.best.ticks / 240.);
