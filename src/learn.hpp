@@ -11,6 +11,7 @@ class RetrySearch {
     struct Sample {
         int tick;
         bool canPress;
+        bool orb;
     };
     struct Attempt {
         int end;
@@ -100,11 +101,30 @@ class RetrySearch {
             {32,20,28}, {7,36,48}, {9,52,36}, {14,68,3}, {28,80,1}, {40,96,56}
         };
         bool distant = n && guide.ticks-e[n-1] > (tap ? 96 : 48);
+        // A ground jump and an orb are separate presses. Probe actual
+        // contact windows before spending the budget on unrelated shifts.
+        if (tap && stalled%3!=0) {
+            for (auto it=samples.rbegin();it!=samples.rend();) {
+                if (!it->orb) { ++it; continue; }
+                int last=it->tick, first=last;
+                while (it!=samples.rend() && it->orb) { first=it->tick; ++it; }
+                for (int t:{(first+last)/2,first,last,first+2,last-2})
+                    if (first<=t && t<=last && insert(t)) return true;
+            }
+        }
         for (auto [d,jump,turn] : probes) {
             int t = guide.ticks-(tap ? jump : turn);
             if (distant && insert(t)) return true;
             if (n && (shift(n-1,-d) || shift(n-1,d))) return true;
             if (!distant && insert(t)) return true;
+            // A jump can end at a wall too high to clear from the floor.
+            // Back up one arc and try landing on a step before jumping
+            // again, or hold the original press through a nearby orb.
+            if (tap && n && !distant && (d==2 || d==4 || d==8 || d==12)) {
+                int down=e[n-1], approach=down-92+d;
+                if (d==2 && n<e.size() && e[n]-down<8 && propose(n,-1,down+24)) return true;
+                if (available(approach,true) && propose(n-1,approach,down+16)) return true;
+            }
             if (d==1 && n && propose(n-1,-1,e[n-1]+12)) return true;
             if (n>stride && (shift(n-1-stride,-d) || shift(n-1-stride,d))) return true;
         }
@@ -132,9 +152,9 @@ public:
         reachedChange = handoff = false;
         recent.clear();
     }
-    std::optional<bool> command(int tick, bool canPress) {
+    std::optional<bool> command(int tick, bool canPress, bool orb=false) {
         while (!recent.empty() && recent.front().tick <= tick-window) recent.pop_front();
-        recent.push_back({tick,canPress});
+        recent.push_back({tick,canPress || orb,orb});
         if (handoff || (tick >= resume && cursor.next == script.size())) return {};
         cursor.advance(script,tick,[](bool){});
         if (!reachedChange && tick >= firstChange) {

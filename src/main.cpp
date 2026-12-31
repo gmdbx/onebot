@@ -388,6 +388,7 @@ struct SceneIndex {
 
 struct Session {
     PlayLayer* owner=nullptr;
+    PlayLayer* pauseAfterDeath=nullptr;
     Mode mode=Mode::Off;
     SceneIndex scene;
     Macro best, recording;
@@ -410,6 +411,7 @@ struct Session {
     void stop() {
         release();
         scene.detach();
+        pauseAfterDeath=nullptr;
         mode=Mode::Off;
         owner=nullptr;
     }
@@ -466,18 +468,40 @@ struct Session {
         }
         auto p=owner->m_player1;
         recording.kind=form(p);
-        bool canPress=p->m_isOnGround || p->m_isBird ||
-                      (p->m_touchingRings && p->m_touchingRings->count());
-        auto scripted=search.command(tick,canPress);
+        bool orb=false;
+        if(auto rings=p->m_touchingRings) {
+            for(unsigned i=0;i<rings->count();++i) {
+                auto o=static_cast<GameObject*>(rings->objectAtIndex(i));
+                if(active(o) && effect(o->m_objectType) && !p->m_usedRings.contains(o->m_uniqueID)) {
+                    orb=true;
+                    break;
+                }
+            }
+        }
+        auto scripted=search.command(tick,p->m_isOnGround || p->m_isBird,orb);
         bool down=scene.decide(owner,tick,cursor.held,scripted);
         if(down!=cursor.held) {
+            if(down) log::info("Learn press {} at {:.1f},{:.1f} ground={} orb={} scripted={}",
+                tick,p->getPositionX(),p->getPositionY(),bool(p->m_isOnGround),orb,scripted.has_value());
             cursor.held=down;
             recording.edges.push_back(tick);
             press(down);
         }
     }
-    void finish(bool won) {
+    void finish(bool won, int obstacle=0) {
         if(!running) return;
+        if(!won && mode==Mode::Learn && search.attempts==1) {
+            for(auto const& w:scene.brain.wave.walls) {
+                if(w.left>120 || w.right< -50 || w.low>180 || w.high< -160) continue;
+                log::info("Nearby {} x {:.1f}..{:.1f} y {:.1f}..{:.1f}",w.solid?"solid":"hazard",
+                    w.left+scene.baseX,w.right+scene.baseX,w.low+scene.baseY,w.high+scene.baseY);
+            }
+            for(auto r:scene.brain.rings) log::info("Ring {} at {:.1f},{:.1f}",int(r.effect),
+                scene.baseX+r.x,scene.baseY+r.y);
+        }
+        log::info("{} attempt {} ended at tick {} pos {:.1f},{:.1f}, object {}, inputs {}, won {}",
+            mode==Mode::Learn?"Learn":"Replay",search.attempts,tick,
+            scene.previousX,scene.previousY,obstacle,recording.edges.size(),won);
         if(mode!=Mode::Learn || tick<0) { stop(); return; }
         auto layer=owner;
         release();
@@ -497,11 +521,7 @@ struct Session {
         // cannot count as new attempts or send another input.
         if(!won && search.retry(recording)) return;
         stop();
-        if(!won) Loader::get()->queueInMainThread([this,layer] {
-            if(owner || PlayLayer::get()!=layer) return;
-            if(!layer->m_isPaused) layer->pauseGame(false);
-            notice("OneBot: no progress. Best macro kept",true);
-        });
+        if(!won) pauseAfterDeath=layer;
     }
 };
 Session bot;
@@ -668,6 +688,13 @@ public:
 class $modify(OneBotPlay, PlayLayer) {
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
+        // GD ignores pause requests during the death animation. Wait for
+        // a live frame after Auto-Retry instead of letting it loop unattended.
+        if(bot.pauseAfterDeath==this && m_player1 && !m_player1->m_isDead) {
+            bot.pauseAfterDeath=nullptr;
+            if(!m_isPaused) pauseGame(false);
+            notice("OneBot: no progress. Best macro kept",true);
+        }
         if(bot.owner==this && bot.mode==Mode::Learn) bot.scene.draw();
     }
     void resetLevel() {
@@ -676,15 +703,16 @@ class $modify(OneBotPlay, PlayLayer) {
         if (bot.owner == this) bot.restart();
     }
     void destroyPlayer(PlayerObject* player, GameObject* cause) {
+        int obstacle=(bot.owner==this && cause) ? cause->m_objectID : 0;
         PlayLayer::destroyPlayer(player, cause);
-        if (bot.owner == this && player && player->m_isDead) bot.finish(false);
+        if (bot.owner == this && player && player->m_isDead) bot.finish(false,obstacle);
     }
     void levelComplete() {
         if (bot.owner == this) bot.finish(true);
         PlayLayer::levelComplete();
     }
     void onExit() {
-        if (bot.owner == this) bot.stop();
+        if (bot.owner == this || bot.pauseAfterDeath == this) bot.stop();
         PlayLayer::onExit();
     }
 };
