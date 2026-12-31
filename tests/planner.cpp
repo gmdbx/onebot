@@ -321,16 +321,23 @@ static void retryTests() {
 
     // Even when every callback spans four ticks, don't retest an input
     // in the same gap or send two transitions at once.
-    search.start({});
-    Macro coarse{281,false,Kind::Tap,{80,84,232,236}};
-    std::set<std::vector<int>> seen;
-    for(int i=0;i<6;++i) {
-        auto sampled=attempt(search,coarse,4);
-        assert(Macro::decode(sampled.encode()));
-        assert(seen.insert(sampled.edges).second);
-        for(int tick:sampled.edges) assert(tick%4==0);
-        assert(search.retry(sampled));
+    for(bool saved:{false,true}) for(int stride:{1,2,4,8}) {
+        Macro coarse{281,false,Kind::Tap,{80,88,232,240}};
+        search.start(saved ? coarse : Macro{});
+        std::set<std::vector<int>> seen;
+        if(saved) seen.insert(coarse.edges);
+        for(int i=0;i<6;++i) {
+            auto sampled=attempt(search,coarse,stride);
+            assert(Macro::decode(sampled.encode()));
+            assert(seen.insert(sampled.edges).second);
+            for(int tick:sampled.edges) assert(tick%stride==0);
+            assert(search.retry(sampled));
+        }
     }
+    Macro longHold{561,false,Kind::Tap,{272}};
+    search.start(longHold);
+    auto released=attempt(search,longHold,8);
+    assert(released.edges.size()>1 && released.edges[0]==272 && released.edges[1]>320);
     for(auto kind:{Kind::Hold,Kind::Flight}) {
         Macro turn{200,false,kind,{130,171}};
         search.start(turn);

@@ -24,6 +24,7 @@ class RetrySearch {
     Cursor cursor;
     int anchor = 0, firstChange = 0, resume = 0;
     int stalled = 0;
+    bool reachedChange = false, handoff = false;
 
     // Keep only the last second of decisions, even on a very long level.
     // The part before this window is identical for all variants.
@@ -67,7 +68,7 @@ class RetrySearch {
         // ground contact is only a constraint when moving it earlier.
         auto available = [&](int t, bool needContact) {
             if (t < 0 || t >= guide.ticks) return false;
-            if (samples.empty()) return true; // ONEBOT1 files have no contact trace
+            if (samples.empty()) return true;
             auto it = std::lower_bound(samples.begin(),samples.end(),t,
                 [](Sample s,int tick){ return s.tick < tick; });
             return it != samples.end() && it->tick == t && (!needContact || it->canPress);
@@ -80,7 +81,9 @@ class RetrySearch {
         auto insert = [&](int t) {
             if (!available(t,tap)) return false;
             auto i = std::lower_bound(e.begin(),e.end(),t)-e.begin();
-            if (tap && i%2) return false;
+            // A long hold can span the whole search window. Release it
+            // to give the predictor another chance to trigger a jump.
+            if (tap && i%2 && t-e[i-1]<6) return false;
             return propose(i,t,t+duration);
         };
 
@@ -126,13 +129,27 @@ public:
     void restart() {
         ++attempts;
         cursor = {};
+        reachedChange = handoff = false;
         recent.clear();
     }
     std::optional<bool> command(int tick, bool canPress) {
         while (!recent.empty() && recent.front().tick <= tick-window) recent.pop_front();
         recent.push_back({tick,canPress});
-        if (tick >= resume && cursor.next == script.size()) return {};
+        if (handoff || (tick >= resume && cursor.next == script.size())) return {};
         cursor.advance(script,tick,[](bool){});
+        if (!reachedChange && tick >= firstChange) {
+            reachedChange = true;
+            // A press moved earlier can land right back on the original
+            // press when the callback skips over it. In that case skip the
+            // original input for one callback, then replan from live data.
+            if (tick > firstChange && tick < guide.ticks) {
+                auto count = std::upper_bound(guide.edges.begin(),guide.edges.end(),tick)-guide.edges.begin();
+                if (cursor.held == bool(count%2)) {
+                    handoff = true;
+                    return !cursor.held;
+                }
+            }
+        }
         return cursor.held;
     }
     bool retry(Macro const& run) {
@@ -151,6 +168,13 @@ public:
         if (early || run.ticks > guide.ticks) {
             guide = run;
             samples = recent;
+        } else if (samples.empty() || (!recent.empty() && recent.back().tick > samples.back().tick)) {
+            // ONEBOT1 files have no callback/contact trace. Recover the
+            // cadence on the first retry. After the input changed, contacts
+            // belong to a different path, so don't rule out a jump there.
+            samples = recent;
+            for (auto& sample : samples)
+                if (sample.tick >= firstChange) sample.canPress = true;
         }
         if (++stalled >= maxStalled) return false;
         return choose();
