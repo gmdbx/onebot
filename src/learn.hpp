@@ -23,7 +23,7 @@ class RetrySearch {
     std::vector<int> script;
     Cursor cursor;
     int anchor = 0, firstChange = 0, resume = 0;
-    int stalled = 0;
+    int stalled = 0, furthest = 0;
     bool reachedChange = false, handoff = false;
 
     // Keep only the last second of decisions, even on a very long level.
@@ -157,13 +157,16 @@ public:
         // If a stored prefix itself no longer works, repair the earlier
         // death locally. The on-disk best is managed independently.
         bool early = run.ticks <= firstChange;
-        bool progress = !anchor || run.ticks >= anchor+12;
-        if (progress || early) {
+        // The working guide can move backwards. Only reset the retry
+        // budget for new progress in this session, never for a recovery.
+        if (!furthest || run.ticks >= furthest+12) {
+            furthest = run.ticks;
+            stalled = 0;
+        }
+        if (!anchor || early || run.ticks >= anchor+12) {
             tried.clear();
             anchor = run.ticks;
-            if (progress) stalled = 0;
-        }
-        if (resume && !early && !progress) remember(script,resume);
+        } else if (resume) remember(script,resume);
         remember(run.edges,run.ticks);
         if (early || run.ticks > guide.ticks) {
             guide = run;

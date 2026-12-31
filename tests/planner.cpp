@@ -356,6 +356,14 @@ static void retryTests() {
         assert(search.attempts<=RetrySearch::maxStalled);
     } while(search.retry(run));
     assert(search.attempts>4);
+
+    // Alternate between a desync in the prefix and reaching the same
+    // obstacle again. Regaining lost ground is not new progress.
+    search.start({});
+    do {
+        run=attempt(search,search.attempts%2 ? shortRun : original);
+        assert(search.attempts<=RetrySearch::maxStalled);
+    } while(search.retry(run));
 }
 
 static void learningLoopTests() {
