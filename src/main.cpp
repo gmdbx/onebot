@@ -1,4 +1,4 @@
-#include "planner.hpp"
+#include "learn.hpp"
 #include "catalog.hpp"
 #include <Geode/ui/Popup.hpp>
 #include <unordered_set>
@@ -36,6 +36,7 @@ bool supported(PlayLayer* p) {
 }
 
 Kind form(PlayerObject* p) {
+    if (p->m_isDashing) return Kind::Hold;
     if (p->m_isDart || p->m_isShip) return Kind::Flight;
     if (p->m_isRobot) return Kind::Hold;
     return Kind::Tap;
@@ -99,6 +100,8 @@ struct SceneIndex {
         previousTick=pathStart=dashId=-1;
         dashEnd=-100;
         reuse=0;
+        dx=0;
+        up=1;
         motion={};
         route={};
         floorY=90.f;
@@ -265,7 +268,7 @@ struct SceneIndex {
         }
     }
 
-    bool decide(PlayLayer* layer,int tick,bool held) {
+    bool decide(PlayLayer* layer,int tick,bool held,std::optional<bool> scripted) {
         auto p=layer->m_player1;
         float x=p->getPositionX(), y=p->getPositionY();
         float forward=p->m_isGoingLeft?-1.f:1.f, sign=p->m_isUpsideDown?-1.f:1.f;
@@ -280,7 +283,7 @@ struct SceneIndex {
         auto mode=movement(p);
         if(mode==Form::None || (p->m_controlsDisabled && !p->m_isDashing) || !layer->m_objects) {
             reuse=route.steps=0; dirty=true;
-            return p->m_isDashing && held;
+            return scripted.value_or(p->m_isDashing && held);
         }
         bool mini=p->m_vehicleSize<.85f;
         float gravity=float(p->m_gravityMod);
@@ -297,7 +300,6 @@ struct SceneIndex {
         bool ground=p->m_isOnGround;
         bool landed=ground && !motion.grounded;
         // Adapt thrust and acceleration from consecutive *live* positions.
-        // Never consult another run or a saved macro.
         if(continuous && !switched && !p->m_isDashing && !dashing && !ground) {
             float accel=(vy-motion.vy)/gravity;
             if(mode==Form::Cube && motion.grounded && held &&
@@ -323,9 +325,20 @@ struct SceneIndex {
         if(gravityChanged) motion.calibrated=false;
         motion.mode=mode; motion.mini=mini; motion.held=held;
         motion.vy=ground?0:vy; motion.grounded=ground; motion.gravity=gravity;
+        // Keep measuring physics throughout the prefix, but never let a
+        // cached path undo an edited input or steer after a different arc.
+        if(scripted) {
+            if(p->m_isDashing && p->m_dashRing) dashId=p->m_dashRing->m_uniqueID;
+            if(dashing && !p->m_isDashing) dashEnd=tick;
+            dashing=p->m_isDashing;
+            dx=forward*motion.speed; up=sign;
+            pathStart=-1;
+            reuse=0;
+            return *scripted;
+        }
         if(p->m_isDashing) {
             if(p->m_dashRing) dashId=p->m_dashRing->m_uniqueID;
-            if(!dashing || !continuous || tick-pathStart>=4 || switched ||
+            if(pathStart<0 || !dashing || !continuous || tick-pathStart>=4 || switched ||
                std::abs(dx-forward*motion.speed)>.045f ||
                std::abs(y-baseY-up*route.y[tick-pathStart])>.6f) {
                 baseX=x; baseY=y; dx=forward*motion.speed; up=sign;
@@ -378,6 +391,7 @@ struct Session {
     Mode mode=Mode::Off;
     SceneIndex scene;
     Macro best, recording;
+    RetrySearch search;
     Cursor cursor;
     std::string fileName;
     int tick=-1;
@@ -405,6 +419,7 @@ struct Session {
         recording={};
         cursor={};
         scene.reset();
+        if(mode==Mode::Learn) search.restart();
         running=true;
     }
     bool start(PlayLayer* p,Mode request) {
@@ -426,7 +441,10 @@ struct Session {
             return false;
         }
         if(best.ticks) Mod::get()->setSavedValue("name-"+fileName,std::string(p->m_level->m_levelName.c_str()));
-        if(request==Mode::Learn) scene.build(p);
+        if(request==Mode::Learn) {
+            search.start(best);
+            scene.build(p);
+        }
         mode=request;
         owner=p;
         return true;
@@ -438,6 +456,7 @@ struct Session {
         if(!std::isfinite(time) || time<0) return;
         if(time>=limit/240.0) { stop(); return; }
         int now=static_cast<int>(std::lround(time*240.0));
+        if(now>=limit) { stop(); return; }
         if(now<=tick) return;
         tick=now;
         if(mode==Mode::Replay) {
@@ -445,7 +464,12 @@ struct Session {
             cursor.advance(best.edges,tick,[this](bool down){press(down);});
             return;
         }
-        bool down=scene.decide(owner,tick,cursor.held);
+        auto p=owner->m_player1;
+        recording.kind=form(p);
+        bool canPress=p->m_isOnGround || p->m_isBird ||
+                      (p->m_touchingRings && p->m_touchingRings->count());
+        auto scripted=search.command(tick,canPress);
+        bool down=scene.decide(owner,tick,cursor.held,scripted);
         if(down!=cursor.held) {
             cursor.held=down;
             recording.edges.push_back(tick);
@@ -454,25 +478,29 @@ struct Session {
     }
     void finish(bool won) {
         if(!running) return;
+        if(mode!=Mode::Learn || tick<0) { stop(); return; }
         auto layer=owner;
-        bool predicting=mode==Mode::Learn;
-        stop();
-        if(!predicting || tick<0) return;
+        release();
         recording.ticks=tick+1;
         recording.complete=won;
-        recording.kind=form(layer->m_player1);
         if(improve(best,recording)) {
             auto path=Mod::get()->getSaveDir()/fileName;
-            if(file::writeStringSafe(path,best.encode()).isErr())
+            if(file::writeStringSafe(path,best.encode()).isErr()) {
                 notice("OneBot: failed to save macro",true);
-            else {
-                Mod::get()->setSavedValue("name-"+fileName,std::string(layer->m_level->m_levelName.c_str()));
-                notice(won?"OneBot: complete macro saved":"OneBot: best run saved");
+                stop();
+                return;
             }
-        } else notice("OneBot: previous macro kept");
-        // One prediction run per request. Never retry a failed path on a loop.
-        if(!won) Loader::get()->queueInMainThread([layer] {
-            if(PlayLayer::get()==layer && !layer->m_isPaused) layer->pauseGame(false);
+            Mod::get()->setSavedValue("name-"+fileName,std::string(layer->m_level->m_levelName.c_str()));
+            if(won) notice("OneBot: complete macro saved");
+        } else if(won) notice("OneBot: previous full macro kept");
+        // Stay disarmed until GD resets the level. Duplicate death callbacks
+        // cannot count as new attempts or send another input.
+        if(!won && search.retry(recording)) return;
+        stop();
+        if(!won) Loader::get()->queueInMainThread([this,layer] {
+            if(owner || PlayLayer::get()!=layer) return;
+            if(!layer->m_isPaused) layer->pauseGame(false);
+            notice("OneBot: no progress. Best macro kept",true);
         });
     }
 };
@@ -592,7 +620,7 @@ class MacroBrowser final : public geode::Popup {
                 } else {
                     if(bot.owner && bot.fileName==e.file) {
                         bot.stop();
-                        if(self->status) self->status->setString("OneBot 0.7.1  OFF");
+                        if(self->status) self->status->setString("OneBot 0.8.0  OFF");
                     }
                     Mod::get()->setSavedValue("name-"+e.file,std::string{});
                     notice("OneBot: macro deleted");
@@ -694,9 +722,10 @@ class $modify(OneBotPause, PauseLayer) {
         add("Replay", -34.f, menu_selector(OneBotPause::replay), "GJ_button_05.png");
         add("Stop", 34.f, menu_selector(OneBotPause::halt), "GJ_button_06.png");
         add("Macros", 102.f, menu_selector(OneBotPause::macros), "GJ_button_04.png");
-        std::string status = "OneBot 0.7.1  OFF";
+        std::string status = "OneBot 0.8.0  OFF";
         if (bot.owner && bot.owner == PlayLayer::get()) {
-            status = bot.mode == Mode::Learn ? "OneBot PREDICT" : "OneBot REPLAY";
+            status = bot.mode == Mode::Learn ?
+                fmt::format("OneBot LEARN  Try {}",bot.search.attempts) : "OneBot REPLAY";
             status += fmt::format("  Best {:.2f}s", bot.best.ticks / 240.);
         }
         auto label = CCLabelBMFont::create(status.c_str(), "goldFont.fnt");
