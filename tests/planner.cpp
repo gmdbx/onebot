@@ -1,9 +1,10 @@
-#include "../src/planner.hpp"
+#include "../src/learn.hpp"
 #include "../src/predict.hpp"
 #include "../src/catalog.hpp"
 #include <chrono>
 #include <cassert>
 #include <iostream>
+#include <set>
 using namespace onebot;
 
 static void trajectoryTests() {
@@ -263,6 +264,214 @@ static void recordTests() {
     for(auto bad:{"","ONEBOT1 240 0 0 0","ONEBOT1 240 30 0 1 4 4","ONEBOT1 240 30 0 1 3 30",
                   "ONEBOT1 60 20 0 1","ONEBOT1 240 20 0 0 2 z"}) assert(!Macro::decode(bad));
 }
+// Run a deterministic controller that always makes the same mistake.
+// As in the mod, record only transitions actually delivered to the game.
+static Macro attempt(RetrySearch& search, Macro const& planned, int stride=1) {
+    search.restart();
+    Macro run{planned.ticks,false,planned.kind,{}};
+    bool held=false;
+    for(int t=0;t<planned.ticks;t+=stride) {
+        auto next=std::upper_bound(planned.edges.begin(),planned.edges.end(),t)-planned.edges.begin();
+        bool down=search.command(t,true).value_or(next%2!=0);
+        if(held!=down) run.edges.push_back(t);
+        held=down;
+    }
+    return run;
+}
+
+static void retryTests() {
+    RetrySearch search;
+    Macro original{283,false,Kind::Tap,{45,46,225,226}};
+    search.start({});
+    auto run=attempt(search,original);
+    assert(run.edges==original.edges);
+    assert(search.retry(run));
+    auto earlier=attempt(search,original);
+    assert(earlier.edges[0]==45 && earlier.edges[1]==46 && earlier.edges[2]<225);
+    assert(search.retry(earlier));
+    auto later=attempt(search,original);
+    assert(later.edges[0]==45 && later.edges[1]==46 && later.edges[2]>225);
+    assert(Macro::decode(later.encode()));
+    assert(!search.retry({300,true,Kind::Tap,{45,46}}));
+
+    // Load a partial recording and change the failed input immediately.
+    // A restart without a death must not consume a new search variant.
+    search.start(original);
+    assert(attempt(search,original).edges==earlier.edges);
+    assert(attempt(search,original).edges==earlier.edges);
+    assert(search.attempts==2);
+    // When the saved prefix is no longer viable, repair the earlier failure.
+    Macro shortRun{90,false,Kind::Tap,{45,46}};
+    assert(search.retry(shortRun));
+    assert(attempt(search,shortRun).edges.front()!=45);
+    assert(!improve(original,shortRun) && original.ticks==283);
+
+    // No click was recorded. Only the two ticks on the platform are valid.
+    search.start({});
+    search.restart();
+    for(int t=0;t<200;t++) assert(!search.command(t,t==165 || t==166));
+    Macro empty{200,false,Kind::Tap,{}};
+    assert(search.retry(empty));
+    auto missing=attempt(search,empty);
+    assert(missing.edges.front()==165 || missing.edges.front()==166);
+    assert(search.retry(missing));
+    auto other=attempt(search,empty);
+    assert(other.edges.front()!=missing.edges.front());
+    assert(!search.retry(other));
+
+    // Even when every callback spans four ticks, don't retest an input
+    // in the same gap or send two transitions at once.
+    for(bool saved:{false,true}) for(int stride:{1,2,4,8}) {
+        Macro coarse{281,false,Kind::Tap,{80,88,232,240}};
+        search.start(saved ? coarse : Macro{});
+        std::set<std::vector<int>> seen;
+        if(saved) seen.insert(coarse.edges);
+        for(int i=0;i<6;++i) {
+            auto sampled=attempt(search,coarse,stride);
+            assert(Macro::decode(sampled.encode()));
+            assert(seen.insert(sampled.edges).second);
+            for(int tick:sampled.edges) assert(tick%stride==0);
+            assert(search.retry(sampled));
+        }
+    }
+    Macro longHold{561,false,Kind::Tap,{272}};
+    search.start(longHold);
+    auto released=attempt(search,longHold,8);
+    assert(released.edges.size()>1 && released.edges[0]==272 && released.edges[1]>320);
+    for(auto kind:{Kind::Hold,Kind::Flight}) {
+        Macro turn{200,false,kind,{130,171}};
+        search.start(turn);
+        auto changed=attempt(search,turn);
+        assert(changed.edges[0]==130 && changed.edges[1]<171);
+        assert(search.retry(changed));
+        changed=attempt(search,turn);
+        assert(changed.edges[0]==130 && changed.edges[1]>171);
+    }
+    // No progress: bound the entire retry loop, even if a one-tick
+    // improvement would be enough to update the best macro on disk.
+    search.start({});
+    do {
+        original.ticks=283+search.attempts%2;
+        run=attempt(search,original);
+        assert(search.attempts<=RetrySearch::maxStalled);
+    } while(search.retry(run));
+    assert(search.attempts>4);
+
+    // Alternate between a desync in the prefix and reaching the same
+    // obstacle again. Regaining lost ground is not new progress.
+    search.start({});
+    do {
+        run=attempt(search,search.attempts%2 ? shortRun : original);
+        assert(search.attempts<=RetrySearch::maxStalled);
+    } while(search.retry(run));
+}
+
+static void learningLoopTests() {
+    // The predictor sees only a floor. Two hazards become active after
+    // take-off, so a fresh prediction alone always dies at the first one.
+    // Check the whole loop, including a clean replay with no prediction.
+    Predictor brain;
+    RetrySearch search;
+    Macro best;
+    auto play=[&](bool replay) {
+        Macro run;
+        Cursor cursor;
+        if(!replay) search.restart();
+        float y=0,v=0;
+        bool held=false;
+        for(int t=0;t<500;++t) {
+            bool down=held;
+            if(replay) {
+                cursor.advance(best.edges,t,[&](bool value){down=value;});
+            } else if(auto scripted=search.command(t,y==0)) {
+                down=*scripted;
+            } else {
+                Motion motion;
+                motion.grounded=y==0;
+                motion.held=held;
+                motion.vy=v;
+                brain.wave.walls={solid(-500,500,-60-y,-15-y)};
+                down=brain.predict(motion).held(0);
+            }
+            if(down!=held) run.edges.push_back(t);
+            held=down;
+            if(y==0 && held) v=2.795f;
+            v-=.05989f;
+            y+=v;
+            if(y<=0) y=v=0;
+            run.ticks=t+1;
+            if(((t>=119 && t<147) || (t>=364 && t<392)) && y<=20) return run;
+        }
+        run.complete=true;
+        return run;
+    };
+    search.start({});
+    for(int expected:{120,365,500}) {
+        auto run=play(false);
+        assert(run.ticks==expected && improve(best,run));
+        assert(search.retry(run)==!run.complete);
+    }
+    assert(best.complete && best.edges.size()==4);
+    best=*Macro::decode(best.encode());
+    assert(play(true).encode()==best.encode());
+}
+
+static void approachTests() {
+    RetrySearch search;
+    Macro jump{283,false,Kind::Tap,{225,226}};
+    search.start({});
+    search.restart();
+    for (int tick=0;tick<jump.ticks;++tick)
+        assert(!search.command(tick,tick<=225,tick>=233 && tick<=239));
+    assert(search.retry(jump));
+    auto orb=attempt(search,jump);
+    assert(orb.edges.size()==4 && orb.edges[0]==225 && orb.edges[1]==226);
+    assert(orb.edges[2]>=233 && orb.edges[2]<=239);
+
+    // A single jump reaches a wall but never clears it. The retry must
+    // explore the preceding landing as well as shifts of the last click.
+    search.start(jump);
+    bool sawApproach=false;
+    for(int i=0;i<12 && !sawApproach;++i) {
+        auto run=attempt(search,jump);
+        assert(Macro::decode(run.encode()));
+        sawApproach=run.edges.size()>=2 && run.edges.front()<160 && run.edges[1]>225;
+        assert(search.retry(run));
+    }
+    assert(sawApproach);
+
+    // Both changes are necessary. A tap at the right tick still dies,
+    // and holding the old takeoff misses the ledge. A short script must
+    // not mark the longer hold as tried when control returns to prediction.
+    for (bool saved:{false,true}) for (int offset:{0,51,400}) {
+        Macro wall{283+offset,false,Kind::Tap,{45+offset,46+offset,225+offset,226+offset}};
+        search.start(saved ? wall : Macro{});
+        bool tapped=false, cleared=false;
+        std::set<std::vector<int>> seen;
+        for (int i=0;i<RetrySearch::maxStalled;++i) {
+            auto run=attempt(search,wall);
+            assert(seen.insert(run.edges).second);
+            if (run.edges.size()>=3 && run.edges[2]==217+offset) {
+                assert(run.edges[0]==45+offset && run.edges[1]==46+offset);
+                if (run.edges.size()==3) {
+                    auto replay=Macro::decode(run.encode());
+                    assert(replay && tapped);
+                    Cursor c;
+                    for (int t=0;t<wall.ticks;++t) {
+                        c.advance(replay->edges,t,[](bool){});
+                        if (t>=217+offset) assert(c.held);
+                    }
+                    cleared=true;
+                    break;
+                }
+                tapped=true;
+            }
+            if (!search.retry(run)) break;
+        }
+        assert(cleared);
+    }
+}
+
 static void dashTests() {
     Predictor brain;
     Motion motion;
@@ -343,6 +552,9 @@ static void timingTests() {
 }
 
 int main() {
+    approachTests();
+    retryTests();
+    learningLoopTests();
     catalogTests();
     timingTests();
     lookaheadTests();

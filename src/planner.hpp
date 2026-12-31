@@ -64,8 +64,7 @@ struct Cursor {
 };
 
 
-// Recording is independent of steering. A failed run cannot affect the
-// controller, and a shorter recording never overwrites a better save.
+// Search may backtrack, but the saved best must never regress.
 inline bool improve(Macro& best, Macro const& run) {
     if (run.ticks <= 0 || run.ticks > limit || best.complete ||
         (!run.complete && run.ticks <= best.ticks)) return false;
