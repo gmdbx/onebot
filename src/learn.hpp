@@ -16,6 +16,7 @@ class RetrySearch {
     struct Attempt {
         int end;
         std::vector<int> edges;
+        bool script;
     };
 
     Macro guide;
@@ -29,9 +30,9 @@ class RetrySearch {
 
     // Keep only the last second of decisions, even on a very long level.
     // The part before this window is identical for all variants.
-    void remember(std::vector<int> const& edges, int end) {
+    void remember(std::vector<int> const& edges, int end, bool requested=false) {
         auto first = std::lower_bound(edges.begin(), edges.end(), anchor-window);
-        tried.push_back({end, {first, edges.end()}});
+        tried.push_back({end, {first, edges.end()}, requested});
     }
 
     // Keep 'count' original edges and optionally insert a new edge.
@@ -48,6 +49,9 @@ class RetrySearch {
         std::vector<int> tail(first,last);
         if (edge >= 0) tail.push_back(edge);
         for (auto const& prev : tried) {
+            // A short script hands off to the predictor. Only the actual
+            // trace tells us whether the button stayed down after handoff.
+            if (prev.script && until>prev.end) continue;
             int end = std::min(until, prev.end);
             if (std::equal(tail.begin(), std::lower_bound(tail.begin(), tail.end(), end),
                            prev.edges.begin(), std::lower_bound(prev.edges.begin(), prev.edges.end(), end)))
@@ -117,12 +121,18 @@ class RetrySearch {
             if (distant && insert(t)) return true;
             if (n && (shift(n-1,-d) || shift(n-1,d))) return true;
             if (!distant && insert(t)) return true;
-            // A jump can end at a wall too high to clear from the floor.
-            // Back up one arc and try landing on a step before jumping
-            // again, or hold the original press through a nearby orb.
+            // A narrow ledge can give the cube a second jump for just
+            // one step. Vary takeoff AND hold through the landing so GD
+            // jumps at first contact, even between two command callbacks.
+            if (tap && n && !distant && guide.ticks-e[n-1]>=24 && d<=16) {
+                int down=e[n-1];
+                if (d==2 && n<e.size() && propose(n,-1,guide.ticks)) return true;
+                if (available(down-d,true) && propose(n-1,down-d,guide.ticks)) return true;
+                if (available(down+d,false) && propose(n-1,down+d,guide.ticks)) return true;
+            }
+            // Also try starting a full jump earlier to land on a step.
             if (tap && n && !distant && (d==2 || d==4 || d==8 || d==12)) {
                 int down=e[n-1], approach=down-92+d;
-                if (d==2 && n<e.size() && e[n]-down<8 && propose(n,-1,down+24)) return true;
                 if (available(approach,true) && propose(n-1,approach,down+16)) return true;
             }
             if (d==1 && n && propose(n-1,-1,e[n-1]+12)) return true;
@@ -186,7 +196,7 @@ public:
         if (!anchor || early || run.ticks >= anchor+12) {
             tried.clear();
             anchor = run.ticks;
-        } else if (resume) remember(script,resume);
+        } else if (resume) remember(script,resume,true);
         remember(run.edges,run.ticks);
         if (early || run.ticks > guide.ticks) {
             guide = run;

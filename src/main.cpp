@@ -481,8 +481,6 @@ struct Session {
         auto scripted=search.command(tick,p->m_isOnGround || p->m_isBird,orb);
         bool down=scene.decide(owner,tick,cursor.held,scripted);
         if(down!=cursor.held) {
-            if(down) log::info("Learn press {} at {:.1f},{:.1f} ground={} orb={} scripted={}",
-                tick,p->getPositionX(),p->getPositionY(),bool(p->m_isOnGround),orb,scripted.has_value());
             cursor.held=down;
             recording.edges.push_back(tick);
             press(down);
@@ -490,18 +488,9 @@ struct Session {
     }
     void finish(bool won, int obstacle=0) {
         if(!running) return;
-        if(!won && mode==Mode::Learn && search.attempts==1) {
-            for(auto const& w:scene.brain.wave.walls) {
-                if(w.left>120 || w.right< -50 || w.low>180 || w.high< -160) continue;
-                log::info("Nearby {} x {:.1f}..{:.1f} y {:.1f}..{:.1f}",w.solid?"solid":"hazard",
-                    w.left+scene.baseX,w.right+scene.baseX,w.low+scene.baseY,w.high+scene.baseY);
-            }
-            for(auto r:scene.brain.rings) log::info("Ring {} at {:.1f},{:.1f}",int(r.effect),
-                scene.baseX+r.x,scene.baseY+r.y);
-        }
-        log::info("{} attempt {} ended at tick {} pos {:.1f},{:.1f}, object {}, inputs {}, won {}",
-            mode==Mode::Learn?"Learn":"Replay",search.attempts,tick,
-            scene.previousX,scene.previousY,obstacle,recording.edges.size(),won);
+        log::info("{} attempt {} ended at tick {}, object {}, inputs {}, won {}",
+            mode==Mode::Learn?"Learn":"Replay",mode==Mode::Learn?search.attempts:1,tick,
+            obstacle,mode==Mode::Learn?recording.edges.size():cursor.next,won);
         if(mode!=Mode::Learn || tick<0) { stop(); return; }
         auto layer=owner;
         release();
@@ -640,7 +629,7 @@ class MacroBrowser final : public geode::Popup {
                 } else {
                     if(bot.owner && bot.fileName==e.file) {
                         bot.stop();
-                        if(self->status) self->status->setString("OneBot 0.8.0  OFF");
+                        if(self->status) self->status->setString("OneBot 0.8.1  OFF");
                     }
                     Mod::get()->setSavedValue("name-"+e.file,std::string{});
                     notice("OneBot: macro deleted");
@@ -690,10 +679,13 @@ class $modify(OneBotPlay, PlayLayer) {
         PlayLayer::postUpdate(dt);
         // GD ignores pause requests during the death animation. Wait for
         // a live frame after Auto-Retry instead of letting it loop unattended.
-        if(bot.pauseAfterDeath==this && m_player1 && !m_player1->m_isDead) {
-            bot.pauseAfterDeath=nullptr;
+        if(bot.pauseAfterDeath==this && m_player1 && !m_player1->m_isDead &&
+           m_gameState.m_levelTime>=.125) {
             if(!m_isPaused) pauseGame(false);
-            notice("OneBot: no progress. Best macro kept",true);
+            if(m_isPaused) {
+                bot.pauseAfterDeath=nullptr;
+                notice("OneBot: no progress. Best macro kept",true);
+            }
         }
         if(bot.owner==this && bot.mode==Mode::Learn) bot.scene.draw();
     }
@@ -750,7 +742,7 @@ class $modify(OneBotPause, PauseLayer) {
         add("Replay", -34.f, menu_selector(OneBotPause::replay), "GJ_button_05.png");
         add("Stop", 34.f, menu_selector(OneBotPause::halt), "GJ_button_06.png");
         add("Macros", 102.f, menu_selector(OneBotPause::macros), "GJ_button_04.png");
-        std::string status = "OneBot 0.8.0  OFF";
+        std::string status = "OneBot 0.8.1  OFF";
         if (bot.owner && bot.owner == PlayLayer::get()) {
             status = bot.mode == Mode::Learn ?
                 fmt::format("OneBot LEARN  Try {}",bot.search.attempts) : "OneBot REPLAY";

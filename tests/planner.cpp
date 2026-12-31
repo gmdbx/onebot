@@ -416,6 +416,62 @@ static void learningLoopTests() {
     assert(play(true).encode()==best.encode());
 }
 
+static void approachTests() {
+    RetrySearch search;
+    Macro jump{283,false,Kind::Tap,{225,226}};
+    search.start({});
+    search.restart();
+    for (int tick=0;tick<jump.ticks;++tick)
+        assert(!search.command(tick,tick<=225,tick>=233 && tick<=239));
+    assert(search.retry(jump));
+    auto orb=attempt(search,jump);
+    assert(orb.edges.size()==4 && orb.edges[0]==225 && orb.edges[1]==226);
+    assert(orb.edges[2]>=233 && orb.edges[2]<=239);
+
+    // A single jump reaches a wall but never clears it. The retry must
+    // explore the preceding landing as well as shifts of the last click.
+    search.start(jump);
+    bool sawApproach=false;
+    for(int i=0;i<12 && !sawApproach;++i) {
+        auto run=attempt(search,jump);
+        assert(Macro::decode(run.encode()));
+        sawApproach=run.edges.size()>=2 && run.edges.front()<160 && run.edges[1]>225;
+        assert(search.retry(run));
+    }
+    assert(sawApproach);
+
+    // Both changes are necessary. A tap at the right tick still dies,
+    // and holding the old takeoff misses the ledge. A short script must
+    // not mark the longer hold as tried when control returns to prediction.
+    for (bool saved:{false,true}) for (int offset:{0,51,400}) {
+        Macro wall{283+offset,false,Kind::Tap,{45+offset,46+offset,225+offset,226+offset}};
+        search.start(saved ? wall : Macro{});
+        bool tapped=false, cleared=false;
+        std::set<std::vector<int>> seen;
+        for (int i=0;i<RetrySearch::maxStalled;++i) {
+            auto run=attempt(search,wall);
+            assert(seen.insert(run.edges).second);
+            if (run.edges.size()>=3 && run.edges[2]==217+offset) {
+                assert(run.edges[0]==45+offset && run.edges[1]==46+offset);
+                if (run.edges.size()==3) {
+                    auto replay=Macro::decode(run.encode());
+                    assert(replay && tapped);
+                    Cursor c;
+                    for (int t=0;t<wall.ticks;++t) {
+                        c.advance(replay->edges,t,[](bool){});
+                        if (t>=217+offset) assert(c.held);
+                    }
+                    cleared=true;
+                    break;
+                }
+                tapped=true;
+            }
+            if (!search.retry(run)) break;
+        }
+        assert(cleared);
+    }
+}
+
 static void dashTests() {
     Predictor brain;
     Motion motion;
@@ -496,6 +552,7 @@ static void timingTests() {
 }
 
 int main() {
+    approachTests();
     retryTests();
     learningLoopTests();
     catalogTests();
